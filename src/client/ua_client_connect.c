@@ -182,7 +182,7 @@ UA_BstrstrClient(const unsigned char *s1, size_t l1, const unsigned char *s2, si
     return (unsigned char *)NULL;
 }
 
-static const unsigned char openssl_PEM_PRE[26] = "-----END CERTIFICATE-----";
+static const unsigned char client_PEM_END[26] = "-----END CERTIFICATE-----";
 
 /* Function to create a signature using remote certificate and nonce.
  * This uses the SecurityPolicy of the SecureChannel. */
@@ -218,7 +218,7 @@ signClientSignature(UA_Client *client, UA_ActivateSessionRequest *request) {
         /* Try to find the delimiter of a PEM certificate. This is a workaround,
          * as certificates should be in DER format. */
         const unsigned char *match =
-            UA_BstrstrClient(rc.data, rc.length, openssl_PEM_PRE, 25);
+            UA_BstrstrClient(rc.data, rc.length, client_PEM_END, 25);
         if(!match)
             return UA_STATUSCODE_BADINTERNALERROR;
         certLen = (uintptr_t)(match - rc.data)+25;
