@@ -216,9 +216,9 @@ UA_DateTime_toStruct(UA_DateTime t) {
         frac += UA_DATETIME_SEC;
     }
 
-    struct mytm ts;
-    memset(&ts, 0, sizeof(struct mytm));
-    __secs_to_tm(secSinceUnixEpoch, &ts);
+    struct musl_tm ts;
+    memset(&ts, 0, sizeof(struct musl_tm));
+    musl_secs_to_tm(secSinceUnixEpoch, &ts);
 
     UA_DateTimeStruct dateTimeStruct;
     dateTimeStruct.year   = (i16)(ts.tm_year + 1900);
@@ -236,15 +236,15 @@ UA_DateTime_toStruct(UA_DateTime t) {
 UA_DateTime
 UA_DateTime_fromStruct(UA_DateTimeStruct ts) {
     /* Seconds since the Unix epoch */
-    struct mytm tm;
-    memset(&tm, 0, sizeof(struct mytm));
+    struct musl_tm tm;
+    memset(&tm, 0, sizeof(struct musl_tm));
     tm.tm_year = ts.year - 1900;
     tm.tm_mon = ts.month - 1;
     tm.tm_mday = ts.day;
     tm.tm_hour = ts.hour;
     tm.tm_min = ts.min;
     tm.tm_sec = ts.sec;
-    long long sec_epoch = __tm_to_secs(&tm);
+    long long sec_epoch = musl_tm_to_secs(&tm);
 
     UA_DateTime t = UA_DATETIME_UNIX_EPOCH;
     t += sec_epoch * UA_DATETIME_SEC;
@@ -810,8 +810,11 @@ checkAdjustRange(const UA_Variant *v, UA_NumericRange *range) {
     /* Check that the number of elements in the variant matches the array
      * dimensions */
     size_t elements = 1;
-    for(size_t i = 0; i < dims_count; ++i)
+    for(size_t i = 0; i < dims_count; ++i) {
+        if(dims[i] != 0 && elements > SIZE_MAX / dims[i])
+            return UA_STATUSCODE_BADINTERNALERROR;
         elements *= dims[i];
+    }
     if(elements != v->arrayLength)
         return UA_STATUSCODE_BADINTERNALERROR;
 
@@ -874,6 +877,11 @@ computeStrides(const UA_Variant *v, const UA_NumericRange range,
             *block = running_dimssize * dimrange;
             *stride = running_dimssize * dims[k];
         }
+        /* Overflow in running_dimssize is only possible when the Variant has
+         * passed a corrupted state through checkAdjustRange. Guard here as a
+         * defence-in-depth measure. */
+        if(running_dimssize != 0 && dims[k] > SIZE_MAX / running_dimssize)
+            break;
         *first += running_dimssize * range.dimensions[k].min;
         running_dimssize *= dims[k];
     }
@@ -1077,7 +1085,7 @@ Variant_setRange(UA_Variant *v, void *array, size_t arraySize,
 
     /* Compute the strides */
     size_t count, block, stride, first;
-    computeStrides(v, range, &count, &block, &stride, &first);
+    computeStrides(v, thisrange, &count, &block, &stride, &first);
     if(count != arraySize)
         return UA_STATUSCODE_BADINDEXRANGEINVALID;
 
@@ -1106,7 +1114,7 @@ Variant_setRange(UA_Variant *v, void *array, size_t arraySize,
 
     /* If members were moved, initialize original array to prevent reuse */
     if(!copy && !v->type->pointerFree)
-        memset(array, 0, sizeof(elem_size)*arraySize);
+        memset(array, 0, elem_size*arraySize);
 
     return retval;
 }
@@ -1939,6 +1947,8 @@ UA_Array_new(size_t size, const UA_DataType *type) {
         return NULL;
     if(size == 0)
         return UA_EMPTY_ARRAY_SENTINEL;
+    if(size > SIZE_MAX / type->memSize)
+        return NULL;
     return UA_calloc(size, type->memSize);
 }
 
@@ -1958,13 +1968,17 @@ UA_Array_copy(const void *src, size_t size,
     if(UA_UNLIKELY(!type || !src))
         return UA_STATUSCODE_BADINTERNALERROR;
 
+    if(size > SIZE_MAX / type->memSize)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+    size_t byteSize = size * type->memSize;
+
     /* calloc, so we don't have to check retval in every iteration of copying */
     *dst = UA_calloc(size, type->memSize);
     if(!*dst)
         return UA_STATUSCODE_BADOUTOFMEMORY;
 
     if(type->pointerFree) {
-        memcpy(*dst, src, type->memSize * size);
+        memcpy(*dst, src, byteSize);
         return UA_STATUSCODE_GOOD;
     }
 
@@ -1989,6 +2003,11 @@ UA_Array_resize(void **p, size_t *size, size_t newSize,
     if(*size == newSize)
         return UA_STATUSCODE_GOOD;
 
+    /* The old and new representations must fit into size_t. */
+    if(*size > SIZE_MAX / type->memSize ||
+       newSize > SIZE_MAX / type->memSize)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
+
     /* Empty array? */
     if(newSize == 0) {
         UA_Array_delete(*p, *size, type);
@@ -1997,16 +2016,19 @@ UA_Array_resize(void **p, size_t *size, size_t newSize,
         return UA_STATUSCODE_GOOD;
     }
 
+    size_t newByteSize = newSize * type->memSize;
+
     /* Make a copy of the members that shall be removed. Realloc can fail during
      * trimming. So we cannot clear the members already here. */
     void *deleteMembers = NULL;
     if(newSize < *size && !type->pointerFree) {
         size_t deleteSize = *size - newSize;
-        deleteMembers = UA_malloc(deleteSize * type->memSize);
+        size_t deleteByteSize = deleteSize * type->memSize;
+        deleteMembers = UA_malloc(deleteByteSize);
         if(!deleteMembers)
             return UA_STATUSCODE_BADOUTOFMEMORY;
-        memcpy(deleteMembers, (void*)((uintptr_t)*p + (newSize * type->memSize)),
-               deleteSize * type->memSize); /* shallow copy */
+        memcpy(deleteMembers, (void*)((uintptr_t)*p + newByteSize),
+               deleteByteSize); /* shallow copy */
     }
 
     void *oldP = *p;
@@ -2014,7 +2036,7 @@ UA_Array_resize(void **p, size_t *size, size_t newSize,
         oldP = NULL;
 
     /* Realloc */
-    void *newP = UA_realloc(oldP, newSize * type->memSize);
+    void *newP = UA_realloc(oldP, newByteSize);
     if(!newP) {
         if(deleteMembers)
             UA_free(deleteMembers);
@@ -2023,11 +2045,13 @@ UA_Array_resize(void **p, size_t *size, size_t newSize,
 
     /* Clear removed members or initialize the new ones. Note that deleteMembers
      * depends on type->pointerFree. */
-    if(newSize > *size)
-        memset((void*)((uintptr_t)newP + (*size * type->memSize)), 0,
-               (newSize - *size) * type->memSize);
-    else if(deleteMembers)
+    if(newSize > *size) {
+        size_t oldByteSize = *size * type->memSize;
+        memset((void*)((uintptr_t)newP + oldByteSize), 0,
+               newByteSize - oldByteSize);
+    } else if(deleteMembers) {
         UA_Array_delete(deleteMembers, *size - newSize, type);
+    }
 
     /* Set the new array */
     *p = newP;
@@ -2040,6 +2064,8 @@ UA_Array_append(void **p, size_t *size, void *newElem,
                 const UA_DataType *type) {
     /* Resize the array */
     size_t oldSize = *size;
+    if(oldSize == SIZE_MAX)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
     UA_StatusCode res = UA_Array_resize(p, size, oldSize+1, type);
     if(res != UA_STATUSCODE_GOOD)
         return res;

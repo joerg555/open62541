@@ -246,9 +246,10 @@ Service_FindServersOnNetwork(UA_Server *server, UA_Session *session,
         return;
     }
 
-    /* Iterate over all records and add to filtered list */
+    /* Count the matching records without placing a cache-sized temporary
+     * array on the stack. The service mutex keeps the list stable between
+     * this pass and the copy pass below. */
     UA_UInt32 filteredCount = 0;
-    UA_STACKARRAY(UA_ServerOnNetwork*, filtered, recordCount);
     serverOnNetwork_list_entry* current;
     LIST_FOREACH(current, &dm->serverOnNetwork, pointers) {
         if(filteredCount >= recordCount)
@@ -258,7 +259,7 @@ Service_FindServersOnNetwork(UA_Server *server, UA_Session *session,
         if(!entryMatchesCapabilityFilter(request->serverCapabilityFilterSize,
                                request->serverCapabilityFilter, current))
             continue;
-        filtered[filteredCount++] = &current->serverOnNetwork;
+        filteredCount++;
     }
 
     if(filteredCount == 0)
@@ -266,16 +267,34 @@ Service_FindServersOnNetwork(UA_Server *server, UA_Session *session,
 
     /* Allocate the array for the response */
     response->servers = (UA_ServerOnNetwork*)
-        UA_malloc(sizeof(UA_ServerOnNetwork)*filteredCount);
+        UA_Array_new(filteredCount, &UA_TYPES[UA_TYPES_SERVERONNETWORK]);
     if(!response->servers) {
         response->responseHeader.serviceResult = UA_STATUSCODE_BADOUTOFMEMORY;
         return;
     }
     response->serversSize = filteredCount;
 
-    /* Copy the server names */
-    for(size_t i = 0; i < filteredCount; i++)
-        UA_ServerOnNetwork_copy(filtered[i], &response->servers[filteredCount-i-1]);
+    /* Copy the server names in the same oldest-to-newest order as before */
+    size_t pos = filteredCount;
+    LIST_FOREACH(current, &dm->serverOnNetwork, pointers) {
+        if(pos == 0)
+            break;
+        if(current->serverOnNetwork.recordId < request->startingRecordId)
+            continue;
+        if(!entryMatchesCapabilityFilter(request->serverCapabilityFilterSize,
+                                         request->serverCapabilityFilter, current))
+            continue;
+        UA_StatusCode retval = UA_ServerOnNetwork_copy(&current->serverOnNetwork,
+                                                        &response->servers[--pos]);
+        if(retval != UA_STATUSCODE_GOOD) {
+            UA_Array_delete(response->servers, response->serversSize,
+                            &UA_TYPES[UA_TYPES_SERVERONNETWORK]);
+            response->servers = NULL;
+            response->serversSize = 0;
+            response->responseHeader.serviceResult = retval;
+            return;
+        }
+    }
 }
 #endif
 
@@ -301,6 +320,7 @@ const char *securityModeStrs[4] = {"-invalid", "-none", "-sign", "-sign+encrypt"
 
 UA_String
 securityPolicyUriPostfix(const UA_String uri) {
+    if(uri.length == 0) return uri;
     for(UA_Byte *b = uri.data + uri.length - 1; b >= uri.data; b--) {
         if(*b != '#')
             continue;
@@ -312,6 +332,12 @@ securityPolicyUriPostfix(const UA_String uri) {
 
 static UA_StatusCode
 updateEndpointUserIdentityToken(UA_Server *server, UA_EndpointDescription *ed) {
+    /* Endpoint arrays are part of the public configuration and can be filled
+     * without UA_ServerConfig_addEndpoint. Validate before using the mode as
+     * an index below. */
+    if((UA_UInt32)ed->securityMode > UA_MESSAGESECURITYMODE_SIGNANDENCRYPT)
+        return UA_STATUSCODE_BADSECURITYMODEREJECTED;
+
     /* Don't change the UserIdentityTokens if there are manually configured
      * entries */
     if(ed->userIdentityTokensSize > 0)
@@ -369,7 +395,9 @@ updateEndpointUserIdentityToken(UA_Server *server, UA_EndpointDescription *ed) {
             postfix = securityPolicyUriPostfix(ed->securityPolicyUri);
         size_t newLen = utp->policyId.length + postfix.length +
             strlen(securityModeStrs[ed->securityMode]);
-        UA_Byte *newString = (UA_Byte*)UA_realloc(utp->policyId.data, newLen);
+        UA_Byte *newString = (UA_Byte*)
+            UA_realloc((void*)((uintptr_t)utp->policyId.data &
+                               ~(uintptr_t)UA_EMPTY_ARRAY_SENTINEL), newLen);
         if(!newString)
             continue;
         size_t pos = utp->policyId.length;
@@ -449,9 +477,18 @@ setCurrentEndPointsArray(UA_Server *server, const UA_String endpointUrl,
                 /* Mirror back the requested EndpointUrl and also add it to the
                  * array of discovery urls */
                 retval |= UA_String_copy(&endpointUrl, &ed->endpointUrl);
-                retval |= UA_Array_appendCopy((void**)&ed->server.discoveryUrls,
-                                              &ed->server.discoveryUrlsSize,
-                                              &endpointUrl, &UA_TYPES[UA_TYPES_STRING]);
+
+                /* Check if the ServerUrl is already present in the DiscoveryUrl array */
+                size_t k = 0;
+                for(; k < ed->server.discoveryUrlsSize; k++) {
+                    if(UA_String_equal(&ed->endpointUrl, &ed->server.discoveryUrls[k]))
+                        break;
+                }
+                if(k == ed->server.discoveryUrlsSize) {
+                    retval |= UA_Array_appendCopy(
+                        (void **)&ed->server.discoveryUrls, &ed->server.discoveryUrlsSize,
+                        &endpointUrl, &UA_TYPES[UA_TYPES_STRING]);
+                }
             }
             if(retval != UA_STATUSCODE_GOOD)
                 goto error;
@@ -518,6 +555,24 @@ process_RegisterServer(UA_Server *server, UA_Session *session,
         return;
     }
 
+    /* No Session backs RegisterServer(2), so only the channel can
+     * authenticate the caller. A local call without a channel is exempt. */
+    if(session->header.channel && session->header.channel->remoteCertificate.length == 0) {
+        responseHeader->serviceResult = UA_STATUSCODE_BADSECURITYMODEINSUFFICIENT;
+        return;
+    }
+
+    /* The certificate must also match the claimed serverUri, otherwise a
+     * differently-identified peer could still overwrite another entry. */
+    if(session->header.channel && session->header.channel->remoteCertificate.length > 0 &&
+       server->config.secureChannelPKI.verifyApplicationURI(
+           &server->config.secureChannelPKI,
+           &session->header.channel->remoteCertificate,
+           &requestServer->serverUri) != UA_STATUSCODE_GOOD) {
+        responseHeader->serviceResult = UA_STATUSCODE_BADCERTIFICATEURIINVALID;
+        return;
+    }
+
     /* Find the server from the request in the registered list */
     registeredServer_list_entry* current;
     registeredServer_list_entry *registeredServer_entry = NULL;
@@ -565,6 +620,23 @@ process_RegisterServer(UA_Server *server, UA_Session *session,
 
     if(requestServer->discoveryUrlsSize == 0) {
         responseHeader->serviceResult = UA_STATUSCODE_BADDISCOVERYURLMISSING;
+        return;
+    }
+
+    /* Bound the records queued for mDNS probing by one registration. */
+    if(requestServer->discoveryUrlsSize > 16) {
+        responseHeader->serviceResult = UA_STATUSCODE_BADTOOMANYOPERATIONS;
+        return;
+    }
+
+    /* Limit new online registrations. Updates to existing records still work
+     * when the registry is full. */
+    if(requestServer->isOnline && !registeredServer_entry &&
+       dm->registeredServersSize >= dm->maxRegisteredServers) {
+        UA_LOG_WARNING_SESSION(server->config.logging, session,
+                               "RegisterServer rejected: The maximum "
+                               "number of registered servers has been reached");
+        responseHeader->serviceResult = UA_STATUSCODE_BADTOOMANYOPERATIONS;
         return;
     }
 

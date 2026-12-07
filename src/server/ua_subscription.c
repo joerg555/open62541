@@ -15,6 +15,7 @@
  *    Copyright 2017 (c) Mattias Bornhager
  *    Copyright 2018 (c) Hilscher Gesellschaft für Systemautomation mbH (Author: Martin Lang)
  *    Copyright 2019 (c) HMS Industrial Networks AB (Author: Jonas Green)
+ *   Copyright 2026 (c) o6 Automation GmbH (Author: Andreas Ebner)
  */
 
 #include "ua_server_internal.h"
@@ -82,7 +83,12 @@ UA_Subscription_delete(UA_Server *server, UA_Subscription *sub) {
         LIST_REMOVE(sub, serverListEntry);
         UA_assert(server->subscriptionsSize > 0);
         server->subscriptionsSize--;
-        server->serverDiagnosticsSummary.currentSubscriptionCount--;
+        /* Only decrement the counter if this subscription was not transferred.
+         * Transferred subscriptions are replaced by a new subscription object
+         * that continues to exist, so the diagnostic counter should not change. */
+        if(!sub->wasTransferred) {
+            server->serverDiagnosticsSummary.currentSubscriptionCount--;
+        }
     }
 
     /* Delete monitored Items */
@@ -132,8 +138,13 @@ UA_Subscription_getMonitoredItem(UA_Subscription *sub, UA_UInt32 monitoredItemId
 static void
 removeOldestRetransmissionMessageFromSub(UA_Subscription *sub) {
     UA_NotificationMessageEntry *oldestEntry =
-        TAILQ_LAST(&sub->retransmissionQueue, NotificationMessageQueue);
+        TAILQ_FIRST(&sub->retransmissionQueue);
+    UA_NotificationMessageEntry *next = TAILQ_NEXT(oldestEntry, listEntry);
     TAILQ_REMOVE(&sub->retransmissionQueue, oldestEntry, listEntry);
+    /* TAILQ_REMOVE already updated the head through tqe_prev. The clang static
+     * analyzer cannot follow that and reports a use-after-free of the removed
+     * entry when the queue is iterated. So set the head explicitly. */
+    TAILQ_FIRST(&sub->retransmissionQueue) = next;
     UA_NotificationMessage_clear(&oldestEntry->message);
     UA_free(oldestEntry);
     --sub->retransmissionQueueSize;
@@ -152,7 +163,7 @@ removeOldestRetransmissionMessageFromSession(UA_Session *session) {
     UA_Subscription *sub;
     TAILQ_FOREACH(sub, &session->subscriptions, sessionListEntry) {
         UA_NotificationMessageEntry *first =
-            TAILQ_LAST(&sub->retransmissionQueue, NotificationMessageQueue);
+            TAILQ_FIRST(&sub->retransmissionQueue);
         if(!first)
             continue;
         if(!oldestEntry || oldestEntry->message.publishTime > first->message.publishTime) {

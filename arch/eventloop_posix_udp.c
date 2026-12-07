@@ -65,7 +65,7 @@ typedef enum {
 } MultiCastType;
 
 typedef union {
-#ifdef UA_ARCHITECTURE_WIN32
+#if !defined(ip_mreqn)
     struct ip_mreq ipv4;
 #else
     struct ip_mreqn ipv4;
@@ -216,17 +216,26 @@ setMulticastInterface(const char *netif, struct addrinfo *info,
             break;
     }
 
-    freeifaddrs(ifaddr);
-    if(!ifa)
+    if(!ifa) {
+        freeifaddrs(ifaddr);
         return UA_STATUSCODE_BADINTERNALERROR;
+    }
 
     /* Write the interface index */
-    if(info->ai_family == AF_INET)
+    if(info->ai_family == AF_INET) {
+#if defined(ip_mreqn)
         req->ipv4.imr_ifindex = idx;
+#elif defined(__APPLE__)
+        struct sockaddr_in *sin = (struct sockaddr_in*)ifa->ifa_addr;
+        req->ipv4.imr_interface = sin->sin_addr;
+#endif
 #if UA_IPV6
-    else /* if(info->ai_family == AF_INET6) */
+    } else { /* if(info->ai_family == AF_INET6) */
         req->ipv6.ipv6mr_interface = idx;
 #endif
+    }
+
+    freeifaddrs(ifaddr);
     return UA_STATUSCODE_GOOD;
 }
 
@@ -239,7 +248,7 @@ setupMulticastRequest(UA_FD socket, MulticastRequest *req, const UA_KeyValueMap 
     if(info->ai_family == AF_INET) {
         struct sockaddr_in *sin = (struct sockaddr_in *)info->ai_addr;
         req->ipv4.imr_multiaddr = sin->sin_addr;
-#ifdef UA_ARCHITECTURE_WIN32
+#if !defined(ip_mreqn)
         req->ipv4.imr_interface.s_addr = htonl(INADDR_ANY); /* default ANY */
 #else
         req->ipv4.imr_address.s_addr = htonl(INADDR_ANY); /* default ANY */
@@ -270,7 +279,13 @@ setupMulticastRequest(UA_FD socket, MulticastRequest *req, const UA_KeyValueMap 
     }
 
     /* Set the interface index */
-    UA_STACKARRAY(char, interfaceAsChar, sizeof(char) * netif->length + 1);
+    if(netif->length >= UA_MAXHOSTNAME_LENGTH) {
+        UA_LOG_ERROR(logger, UA_LOGCATEGORY_NETWORK,
+                     "UDP %u\t| Network interface name too long",
+                     (unsigned)socket);
+        return UA_STATUSCODE_BADINTERNALERROR;
+    }
+    char interfaceAsChar[UA_MAXHOSTNAME_LENGTH];
     memcpy(interfaceAsChar, netif->data, netif->length);
     interfaceAsChar[netif->length] = 0;
     return setMulticastInterface(interfaceAsChar, info, req, logger);
@@ -532,6 +547,8 @@ setupSendMultiCast(UA_FD fd, struct addrinfo *info, const UA_KeyValueMap *params
 #ifdef UA_ARCHITECTURE_WIN32
                             (const char *)&req.ipv4.imr_interface,
                             sizeof(struct in_addr));
+#elif defined(__APPLE__)
+                            &req.ipv4.imr_interface, sizeof(struct in_addr));
 #else
                             &req.ipv4, sizeof(req.ipv4));
 #endif
@@ -805,7 +822,14 @@ UDP_registerListenSocket(UA_POSIXConnectionManager *pcm, UA_UInt16 port,
         struct sockaddr_in sin;
         memset(&sin, 0, sizeof(sin));
         socklen_t len = sizeof(sin);
-        getsockname(listenSocket, (struct sockaddr *)&sin, &len);
+        if(getsockname(listenSocket, (struct sockaddr *)&sin, &len) != 0) {
+            UA_LOG_SOCKET_ERRNO_WRAP(
+                UA_LOG_WARNING(el->eventLoop.logger, UA_LOGCATEGORY_NETWORK,
+                            "UDP %u\t| getsockname failed (%s)",
+                            (unsigned)listenSocket, errno_str));
+            UA_close(listenSocket);
+            return UA_STATUSCODE_BADCONNECTIONREJECTED;
+        }
         port = ntohs(sin.sin_port);
     }
 
@@ -1218,8 +1242,8 @@ UDP_openReceiveConnection(UA_POSIXConnectionManager *pcm, const UA_KeyValueMap *
         char hn[UA_MAXHOSTNAME_LENGTH];
         if(hostStrings[i].length >= sizeof(hn))
             continue;
-        memcpy(hn, hostStrings[i].data, hostStrings->length);
-        hn[hostStrings->length] = '\0';
+        memcpy(hn, hostStrings[i].data, hostStrings[i].length);
+        hn[hostStrings[i].length] = '\0';
         UA_StatusCode rv =
             UDP_registerListenSockets(pcm, hn, *port, params, application,
                                       context, connectionCallback, validate);

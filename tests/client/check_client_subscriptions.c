@@ -74,6 +74,71 @@ dataChangeHandler(UA_Client *client, UA_UInt32 subId, void *subContext,
 }
 
 static void
+clearSubscriptionsDataChangeHandler(UA_Client *client, UA_UInt32 subId,
+                                    void *subContext, UA_UInt32 monId,
+                                    void *monContext, UA_DataValue *value) {
+    __Client_Subscriptions_clean(client);
+}
+
+static void
+clearSubscriptionsInactivityHandler(UA_Client *client, UA_UInt32 subId,
+                                    void *subContext) {
+    __Client_Subscriptions_clean(client);
+}
+
+static void
+clearSubscriptionsDeleteHandler(UA_Client *client, UA_UInt32 subId,
+                                void *subContext) {
+    __Client_Subscriptions_clean(client);
+}
+
+static void
+clearSubscriptionsMonitoredItemDeleteHandler(UA_Client *client,
+                                             UA_UInt32 subId,
+                                             void *subContext,
+                                             UA_UInt32 monId,
+                                             void *monContext) {
+    __Client_Subscriptions_clean(client);
+}
+
+static UA_Client *
+newConnectedClient(void) {
+    UA_Client *client = UA_Client_new();
+    UA_ClientConfig_setDefault(UA_Client_getConfig(client));
+    ck_assert_uint_eq(UA_Client_connect(client, "opc.tcp://localhost:4840"),
+                      UA_STATUSCODE_GOOD);
+    return client;
+}
+
+static UA_UInt32
+createTestSubscription(UA_Client *client,
+                       UA_Client_DeleteSubscriptionCallback deleteCallback) {
+    UA_CreateSubscriptionRequest request =
+        UA_CreateSubscriptionRequest_default();
+    UA_CreateSubscriptionResponse response =
+        UA_Client_Subscriptions_create(client, request, NULL, NULL,
+                                       deleteCallback);
+    ck_assert_uint_eq(response.responseHeader.serviceResult,
+                      UA_STATUSCODE_GOOD);
+    return response.subscriptionId;
+}
+
+static UA_UInt32
+createTestMonitoredItem(UA_Client *client, UA_UInt32 subId,
+                        UA_Client_DataChangeNotificationCallback callback,
+                        UA_Client_DeleteMonitoredItemCallback deleteCallback) {
+    UA_MonitoredItemCreateRequest request =
+        UA_MonitoredItemCreateRequest_default(
+            UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_STATE));
+    UA_MonitoredItemCreateResult response =
+        UA_Client_MonitoredItems_createDataChange(
+            client, subId, UA_TIMESTAMPSTORETURN_BOTH, request, NULL,
+            callback, deleteCallback);
+    ck_assert_uint_eq(response.statusCode, UA_STATUSCODE_GOOD);
+    return response.monitoredItemId;
+}
+
+static void
 createSubscriptionCallback(UA_Client *client, void *userdata, UA_UInt32 requestId,
                            void *r) {
     UA_CreateSubscriptionResponse_copy((const UA_CreateSubscriptionResponse *)r,
@@ -107,6 +172,123 @@ deleteSubscriptionsCallback(UA_Client *client, void *userdata, UA_UInt32 request
     UA_DeleteSubscriptionsResponse_copy((const UA_DeleteSubscriptionsResponse *)r,
                                         (UA_DeleteSubscriptionsResponse *)userdata);
 }
+
+START_TEST(Client_notification_callback_clears_subscription) {
+    UA_Client *client = newConnectedClient();
+    UA_UInt32 subId = createTestSubscription(client, NULL);
+    createTestMonitoredItem(client, subId,
+                            clearSubscriptionsDataChangeHandler, NULL);
+
+    UA_StatusCode retval;
+    running = false;
+    THREAD_JOIN(server_thread);
+    UA_Server_run_iterate(server, true);
+    retval = UA_Client_run_iterate(client, 1);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    UA_fakeSleep((UA_UInt32)publishingInterval + 1);
+    UA_Server_run_iterate(server, true);
+    retval = UA_Client_run_iterate(client, 1);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert(LIST_EMPTY(&client->subscriptions));
+
+    running = true;
+    THREAD_CREATE(server_thread, serverloop);
+    UA_Client_disconnect(client);
+    UA_Client_delete(client);
+}
+END_TEST
+
+START_TEST(Client_monitoreditem_delete_callback_clears_subscriptions) {
+    UA_Client *client = newConnectedClient();
+    UA_UInt32 subId = createTestSubscription(client, NULL);
+    UA_UInt32 monIds[2];
+    monIds[0] = createTestMonitoredItem(
+        client, subId, dataChangeHandler,
+        clearSubscriptionsMonitoredItemDeleteHandler);
+    monIds[1] = createTestMonitoredItem(client, subId,
+                                        dataChangeHandler, NULL);
+    UA_DeleteMonitoredItemsRequest deleteRequest;
+    UA_DeleteMonitoredItemsRequest_init(&deleteRequest);
+    deleteRequest.subscriptionId = subId;
+    deleteRequest.monitoredItemIdsSize = 2;
+    deleteRequest.monitoredItemIds = monIds;
+    UA_DeleteMonitoredItemsResponse deleteResponse =
+        UA_Client_MonitoredItems_delete(client, deleteRequest);
+    ck_assert_uint_eq(deleteResponse.responseHeader.serviceResult,
+                      UA_STATUSCODE_GOOD);
+    UA_DeleteMonitoredItemsResponse_clear(&deleteResponse);
+    ck_assert(LIST_EMPTY(&client->subscriptions));
+
+    UA_Client_disconnect(client);
+    UA_Client_delete(client);
+}
+END_TEST
+
+START_TEST(Client_monitoreditem_create_callback_clears_subscriptions) {
+    UA_Client *client = newConnectedClient();
+    UA_UInt32 subId = createTestSubscription(client, NULL);
+    UA_MonitoredItemCreateRequest items[2];
+    items[0] = UA_MonitoredItemCreateRequest_default(
+        UA_NODEID_NUMERIC(0, UINT32_MAX));
+    items[1] = UA_MonitoredItemCreateRequest_default(
+        UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_STATE));
+    void *contexts[2] = {NULL, NULL};
+    UA_Client_DataChangeNotificationCallback callbacks[2] = {
+        dataChangeHandler, dataChangeHandler};
+    UA_Client_DeleteMonitoredItemCallback deleteCallbacks[2] = {
+        clearSubscriptionsMonitoredItemDeleteHandler, NULL};
+    UA_CreateMonitoredItemsRequest request;
+    UA_CreateMonitoredItemsRequest_init(&request);
+    request.subscriptionId = subId;
+    request.timestampsToReturn = UA_TIMESTAMPSTORETURN_BOTH;
+    request.itemsToCreate = items;
+    request.itemsToCreateSize = 2;
+    UA_CreateMonitoredItemsResponse response =
+        UA_Client_MonitoredItems_createDataChanges(
+            client, request, contexts, callbacks, deleteCallbacks);
+    ck_assert_uint_eq(response.responseHeader.serviceResult,
+                      UA_STATUSCODE_GOOD);
+    UA_CreateMonitoredItemsResponse_clear(&response);
+    ck_assert(LIST_EMPTY(&client->subscriptions));
+
+    UA_Client_disconnect(client);
+    UA_Client_delete(client);
+}
+END_TEST
+
+START_TEST(Client_delete_callback_clears_subscriptions) {
+    UA_Client *client = newConnectedClient();
+    createTestSubscription(client, clearSubscriptionsDeleteHandler);
+
+    lockClient(client);
+    __Client_Subscriptions_clean(client);
+    unlockClient(client);
+    ck_assert(LIST_EMPTY(&client->subscriptions));
+    UA_Client_disconnect(client);
+    UA_Client_delete(client);
+}
+END_TEST
+
+START_TEST(Client_inactivity_callback_clears_subscription) {
+    UA_Client *client = newConnectedClient();
+    UA_ClientConfig *config = UA_Client_getConfig(client);
+    config->subscriptionInactivityCallback =
+        clearSubscriptionsInactivityHandler;
+    createTestSubscription(client, NULL);
+
+    UA_Client_Subscription *sub = LIST_FIRST(&client->subscriptions);
+    ck_assert(sub != NULL);
+    sub->lastActivity = 0;
+    client->currentlyOutStandingPublishRequests = 1;
+    lockClient(client);
+    __Client_Subscriptions_backgroundPublishInactivityCheck(client);
+    unlockClient(client);
+    ck_assert(LIST_EMPTY(&client->subscriptions));
+
+    UA_Client_disconnect(client);
+    UA_Client_delete(client);
+}
+END_TEST
 
 START_TEST(Client_subscription) {
     UA_Client *client = UA_Client_new();
@@ -153,14 +335,14 @@ START_TEST(Client_subscription) {
     running = false;
     THREAD_JOIN(server_thread);
 
-    UA_Server_run_iterate(server, true);
+    UA_Server_run_iterate(server, false);
     retval = UA_Client_run_iterate(client, 1);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
     UA_fakeSleep((UA_UInt32)publishingInterval + 1);
 
     notificationReceived = false;
-    UA_Server_run_iterate(server, true);
+    UA_Server_run_iterate(server, false);
     retval = UA_Client_run_iterate(client, 1);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(notificationReceived, true);
@@ -203,7 +385,7 @@ START_TEST(Client_subscription_async) {
 
     response.responseHeader.serviceResult = 1;
     do {
-        UA_Server_run_iterate(server, true);
+        UA_Server_run_iterate(server, false);
         retval = UA_Client_run_iterate(client, 1);
         ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     } while(response.responseHeader.serviceResult == 1);
@@ -227,7 +409,7 @@ START_TEST(Client_subscription_async) {
 
     modifySubscriptionResponse.responseHeader.serviceResult = 1;
     do {
-        UA_Server_run_iterate(server, true);
+        UA_Server_run_iterate(server, false);
         retval = UA_Client_run_iterate(client, 1);
         ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     } while(modifySubscriptionResponse.responseHeader.serviceResult == 1);
@@ -253,7 +435,7 @@ START_TEST(Client_subscription_async) {
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
     do {
-        UA_Server_run_iterate(server, true);
+        UA_Server_run_iterate(server, false);
         retval = UA_Client_run_iterate(client, 0);
         ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     } while(monResponse.resultsSize == 0 &&
@@ -267,7 +449,7 @@ START_TEST(Client_subscription_async) {
     UA_fakeSleep((UA_UInt32)publishingInterval + 1);
 
     notificationReceived = false;
-    UA_Server_run_iterate(server, true);
+    UA_Server_run_iterate(server, false);
     retval = UA_Client_run_iterate(client, 1);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(notificationReceived, true);
@@ -287,7 +469,7 @@ START_TEST(Client_subscription_async) {
 
     monDeleteResponse.responseHeader.serviceResult = 1;
     do {
-        UA_Server_run_iterate(server, true);
+        UA_Server_run_iterate(server, false);
         retval = UA_Client_run_iterate(client, 1);
         ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     } while(monDeleteResponse.responseHeader.serviceResult == 1);
@@ -309,7 +491,7 @@ START_TEST(Client_subscription_async) {
 
     subDeleteResponse.responseHeader.serviceResult = 1;
     do {
-        UA_Server_run_iterate(server, true);
+        UA_Server_run_iterate(server, false);
         retval = UA_Client_run_iterate(client, 1);
         ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     } while(subDeleteResponse.responseHeader.serviceResult == 1);
@@ -398,7 +580,7 @@ START_TEST(Client_subscription_createDataChanges) {
     retval = UA_Client_run_iterate(client, 1);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     UA_fakeSleep((UA_UInt32)publishingInterval + 1);
-    UA_Server_run_iterate(server, true);
+    UA_Server_run_iterate(server, false);
 
     notificationReceived = false;
     countNotificationReceived = 0;
@@ -409,7 +591,7 @@ START_TEST(Client_subscription_createDataChanges) {
     ck_assert_uint_eq(countNotificationReceived, 2);
 
     UA_fakeSleep((UA_UInt32)publishingInterval + 1);
-    UA_Server_run_iterate(server, true);
+    UA_Server_run_iterate(server, false);
 
     notificationReceived = false;
     retval = UA_Client_run_iterate(client, 1);
@@ -521,19 +703,33 @@ START_TEST(Client_subscription_modifyMonitoredItem) {
     newMonitoredItemIds[0] = createResponse.results[0].monitoredItemId;
     UA_CreateMonitoredItemsResponse_clear(&createResponse);
 
-    UA_fakeSleep((UA_UInt32)publishingInterval + 1);
+    /* manually control the publish cycles */
+    running = false;
+    THREAD_JOIN(server_thread);
 
     /* Receive the initial value */
     notificationReceived = false;
     countNotificationReceived = 0;
-    retval = UA_Client_run_iterate(client, (UA_UInt16)(publishingInterval + 1));
+    retval = UA_Client_run_iterate(client, 0);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    UA_fakeSleep((UA_UInt32)publishingInterval + 1);
+    UA_Server_run_iterate(server, false);
+    retval = UA_Client_run_iterate(client, 0);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    for(size_t i = 0; i < 10 && !notificationReceived; ++i) {
+        UA_Server_run_iterate(server, false);
+        retval = UA_Client_run_iterate(client, 0);
+        ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    }
     ck_assert_uint_eq(notificationReceived, true);
     ck_assert_uint_eq(countNotificationReceived, 1);
 
     /* No further update */
     notificationReceived = false;
-    retval = UA_Client_run_iterate(client, (UA_UInt16)(publishingInterval + 1));
+    retval = UA_Client_run_iterate(client, 0);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    UA_Server_run_iterate(server, false);
+    retval = UA_Client_run_iterate(client, 0);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(notificationReceived, false);
     ck_assert_uint_eq(countNotificationReceived, 1);
@@ -550,19 +746,26 @@ START_TEST(Client_subscription_modifyMonitoredItem) {
     modifyRequest.itemsToModify = &modify1;
     modifyRequest.itemsToModifySize = 1;
 
+    running = true;
+    THREAD_CREATE(server_thread, serverloop);
+
     UA_ModifyMonitoredItemsResponse modifyResponse =
         UA_Client_MonitoredItems_modify(client, modifyRequest);
     ck_assert_uint_eq(modifyResponse.resultsSize, 1);
     ck_assert_uint_eq(modifyResponse.results[0].statusCode, UA_STATUSCODE_GOOD);
     UA_ModifyMonitoredItemsResponse_clear(&modifyResponse);
 
-    /* Sleep longer than the publishing interval */
-    UA_fakeSleep((UA_UInt32)publishingInterval + 1);
+    running = false;
+    THREAD_JOIN(server_thread);
 
-    /* Don't receive an immediate update */
+    /* Sleep longer than the publishing interval */
     notificationReceived = false;
     countNotificationReceived = 0;
-    retval = UA_Client_run_iterate(client, (UA_UInt16)(publishingInterval + 1));
+    retval = UA_Client_run_iterate(client, 0);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    UA_fakeSleep((UA_UInt32)publishingInterval + 1);
+    UA_Server_run_iterate(server, false);
+    retval = UA_Client_run_iterate(client, 0);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(notificationReceived, false);
     ck_assert_uint_eq(countNotificationReceived, 0);
@@ -577,33 +780,44 @@ START_TEST(Client_subscription_modifyMonitoredItem) {
         &UA_TYPES[UA_TYPES_DATACHANGEFILTER];
     modify1.requestedParameters.filter.encoding = UA_EXTENSIONOBJECT_DECODED;
 
+    running = true;
+    THREAD_CREATE(server_thread, serverloop);
+
     modifyResponse = UA_Client_MonitoredItems_modify(client, modifyRequest);
     ck_assert_uint_eq(modifyResponse.resultsSize, 1);
     ck_assert_uint_eq(modifyResponse.results[0].statusCode, UA_STATUSCODE_GOOD);
     UA_ModifyMonitoredItemsResponse_clear(&modifyResponse);
 
-    /* Sleep longer than the publishing interval */
-    UA_fakeSleep((UA_UInt32)publishingInterval + 1);
-    UA_realSleep((UA_UInt32)publishingInterval + 1);
+    running = false;
+    THREAD_JOIN(server_thread);
 
+    /* Sleep longer than the publishing interval */
     notificationReceived = false;
     countNotificationReceived = 0;
-    retval = UA_Client_run_iterate(client, (UA_UInt16)(publishingInterval + 1));
+    retval = UA_Client_run_iterate(client, 0);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    UA_fakeSleep((UA_UInt32)publishingInterval + 1);
+    UA_Server_run_iterate(server, false);
+    retval = UA_Client_run_iterate(client, 0);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(notificationReceived, false);
     ck_assert_uint_eq(countNotificationReceived, 0);
 
     /* Sleep long enough to trigger the next sampling. */
     UA_fakeSleep((UA_UInt32)(publishingInterval * 0.6));
-    UA_realSleep((UA_UInt32)(publishingInterval * 0.6));
+    UA_Server_run_iterate(server, false);
 
     /* Sleep long enough to trigger the publish callback */
     UA_fakeSleep((UA_UInt32)publishingInterval + 1);
-    retval = UA_Client_run_iterate(client, (UA_UInt16)(publishingInterval + 1));
+    UA_Server_run_iterate(server, false);
+    retval = UA_Client_run_iterate(client, 0);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     /* No change here, as the value subscribed value has no source timestamp. */
     ck_assert_uint_eq(notificationReceived, false);
     ck_assert_uint_eq(countNotificationReceived, 0);
+
+    running = true;
+    THREAD_CREATE(server_thread, serverloop);
 
     /* Delete and clean up */
     UA_DeleteMonitoredItemsRequest deleteRequest;
@@ -688,7 +902,7 @@ START_TEST(Client_subscription_createDataChanges_async) {
 
     createResponse.responseHeader.serviceResult = 1;
     do {
-        UA_Server_run_iterate(server, true);
+        UA_Server_run_iterate(server, false);
         retval = UA_Client_run_iterate(client, 1);
         ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     } while(createResponse.responseHeader.serviceResult == 1);
@@ -706,7 +920,7 @@ START_TEST(Client_subscription_createDataChanges_async) {
     UA_CreateMonitoredItemsResponse_clear(&createResponse);
 
     UA_fakeSleep((UA_UInt32)publishingInterval + 1);
-    UA_Server_run_iterate(server, true);
+    UA_Server_run_iterate(server, false);
 
     notificationReceived = false;
     countNotificationReceived = 0;
@@ -716,17 +930,13 @@ START_TEST(Client_subscription_createDataChanges_async) {
     ck_assert_uint_eq(countNotificationReceived, 2);
 
     UA_fakeSleep((UA_UInt32)publishingInterval + 1);
-    UA_Server_run_iterate(server, true);
+    UA_Server_run_iterate(server, false);
 
     notificationReceived = false;
     retval = UA_Client_run_iterate(client, 1);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(notificationReceived, true);
     ck_assert_uint_eq(countNotificationReceived, 3);
-
-    /* run the server in an independent thread again */
-    running = true;
-    THREAD_CREATE(server_thread, serverloop);
 
     UA_DeleteMonitoredItemsRequest deleteRequest;
     UA_DeleteMonitoredItemsRequest_init(&deleteRequest);
@@ -735,12 +945,18 @@ START_TEST(Client_subscription_createDataChanges_async) {
     deleteRequest.monitoredItemIdsSize = 3;
 
     UA_DeleteMonitoredItemsResponse deleteResponse;
+    UA_DeleteMonitoredItemsResponse_init(&deleteResponse);
     retval = UA_Client_MonitoredItems_delete_async(client, deleteRequest,
                                                    deleteMonitoredItemsCallback, &deleteResponse, &reqId);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-    UA_realSleep(500);  // need to wait until response is at the client
-    retval = UA_Client_run_iterate(client, 0);
-    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    for(size_t i = 0; i < 1000 &&
+        deleteResponse.responseHeader.serviceResult == UA_STATUSCODE_GOOD &&
+        deleteResponse.resultsSize == 0; ++i) {
+        UA_Server_run_iterate(server, false);
+        retval = UA_Client_run_iterate(client, 0);
+        ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    }
 
     ck_assert_uint_eq(deleteResponse.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(deleteResponse.resultsSize, 3);
@@ -750,8 +966,132 @@ START_TEST(Client_subscription_createDataChanges_async) {
 
     UA_DeleteMonitoredItemsResponse_clear(&deleteResponse);
 
+    /* run the server in an independent thread again */
+    running = true;
+    THREAD_CREATE(server_thread, serverloop);
+
     // Async subscription deletion is tested in Client_subscription_async
     // simplify test case using synchronous here
+    retval = UA_Client_Subscriptions_deleteSingle(client, subId);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_Client_disconnect(client);
+    UA_Client_delete(client);
+}
+END_TEST
+
+/* Records the MonitoredItems that the client deleted internally */
+static UA_UInt32 deletedMonitoredItemIds[4];
+static size_t deletedMonitoredItemCount;
+
+static void
+countingDeleteMonitoredItemCallback(UA_Client *client, UA_UInt32 subId, void *subContext,
+                                    UA_UInt32 monId, void *monContext) {
+    if(deletedMonitoredItemCount < 4)
+        deletedMonitoredItemIds[deletedMonitoredItemCount] = monId;
+    deletedMonitoredItemCount++;
+}
+
+/* The results of a DeleteMonitoredItems response are indexed like the
+ * MonitoredItemIds of the request. A server that returns more results than
+ * requested must not make the client read MonitoredItemIds past the end of its
+ * own request array. */
+START_TEST(Client_monitoredItems_delete_resultsSizeMismatch) {
+    UA_Client *client = UA_Client_new();
+    UA_ClientConfig_setDefault(UA_Client_getConfig(client));
+    UA_StatusCode retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_CreateSubscriptionRequest request = UA_CreateSubscriptionRequest_default();
+    UA_CreateSubscriptionResponse response =
+        UA_Client_Subscriptions_create(client, request, NULL, NULL, NULL);
+    ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    UA_UInt32 subId = response.subscriptionId;
+
+    /* Two MonitoredItems, both with a delete callback */
+    UA_UInt32 monIds[2];
+    deletedMonitoredItemCount = 0;
+    for(size_t i = 0; i < 2; i++) {
+        UA_MonitoredItemCreateRequest monRequest =
+            UA_MonitoredItemCreateRequest_default(
+                UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_CURRENTTIME));
+        UA_MonitoredItemCreateResult monResult =
+            UA_Client_MonitoredItems_createDataChange(client, subId,
+                UA_TIMESTAMPSTORETURN_BOTH, monRequest, NULL, dataChangeHandler,
+                countingDeleteMonitoredItemCallback);
+        ck_assert_uint_eq(monResult.statusCode, UA_STATUSCODE_GOOD);
+        monIds[i] = monResult.monitoredItemId;
+    }
+
+    /* Take over the server thread, so that the response below is the first one
+     * processed for the request */
+    running = false;
+    THREAD_JOIN(server_thread);
+
+    /* Request the deletion of the first MonitoredItem only */
+    UA_DeleteMonitoredItemsRequest deleteRequest;
+    UA_DeleteMonitoredItemsRequest_init(&deleteRequest);
+    deleteRequest.subscriptionId = subId;
+    deleteRequest.monitoredItemIds = &monIds[0];
+    deleteRequest.monitoredItemIdsSize = 1;
+
+    UA_DeleteMonitoredItemsResponse deleteResponse;
+    UA_DeleteMonitoredItemsResponse_init(&deleteResponse);
+    UA_UInt32 requestId = 0;
+    retval = UA_Client_MonitoredItems_delete_async(client, deleteRequest,
+                                                   deleteMonitoredItemsCallback,
+                                                   &deleteResponse, &requestId);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    /* Encode a response with two results for the single requested item */
+    UA_StatusCode results[2] = {UA_STATUSCODE_GOOD, UA_STATUSCODE_GOOD};
+    UA_DeleteMonitoredItemsResponse badResponse;
+    UA_DeleteMonitoredItemsResponse_init(&badResponse);
+    badResponse.results = results;
+    badResponse.resultsSize = 2;
+
+    const UA_DataType *responseType =
+        &UA_TYPES[UA_TYPES_DELETEMONITOREDITEMSRESPONSE];
+    UA_ByteString encodedType = UA_BYTESTRING_NULL;
+    UA_ByteString encodedResponse = UA_BYTESTRING_NULL;
+    retval = UA_encodeBinary(&responseType->binaryEncodingId,
+                             &UA_TYPES[UA_TYPES_NODEID], &encodedType);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    retval = UA_encodeBinary(&badResponse, responseType, &encodedResponse);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_ByteString message;
+    retval = UA_ByteString_allocBuffer(&message, encodedType.length +
+                                       encodedResponse.length);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    memcpy(message.data, encodedType.data, encodedType.length);
+    memcpy(message.data + encodedType.length, encodedResponse.data,
+           encodedResponse.length);
+
+    lockClient(client);
+    retval = processServiceResponse(client, &client->channel, UA_MESSAGETYPE_MSG,
+                                    requestId, &message);
+    unlockClient(client);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    /* The application still sees the response as sent by the server */
+    ck_assert_uint_eq(deleteResponse.responseHeader.serviceResult,
+                      UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(deleteResponse.resultsSize, 2);
+
+    /* No MonitoredItem was removed from the internal representation */
+    ck_assert_uint_eq(deletedMonitoredItemCount, 0);
+
+    UA_ByteString_clear(&message);
+    UA_ByteString_clear(&encodedResponse);
+    UA_ByteString_clear(&encodedType);
+    UA_DeleteMonitoredItemsResponse_clear(&deleteResponse);
+    UA_CreateSubscriptionResponse_clear(&response);
+
+    /* run the server in an independent thread again */
+    running = true;
+    THREAD_CREATE(server_thread, serverloop);
+
     retval = UA_Client_Subscriptions_deleteSingle(client, subId);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
@@ -871,7 +1211,7 @@ START_TEST(Client_subscription_priority) {
 
     /* Ensure that the subscription is late */
     UA_fakeSleep((UA_UInt32)(publishingInterval + 1));
-    UA_Server_run_iterate(server, true);
+    UA_Server_run_iterate(server, false);
 
     /* run the server in an independent thread again */
     running = true;
@@ -956,7 +1296,7 @@ START_TEST(Client_subscription_connectionClose) {
 
     retval = UA_Client_run_iterate(client, 1);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-    UA_Server_run_iterate(server, true);
+    UA_Server_run_iterate(server, false);
 
     /* Send Publish requests */
     retval = UA_Client_run_iterate(client, 1);
@@ -965,7 +1305,7 @@ START_TEST(Client_subscription_connectionClose) {
     /* Still receiving on the MonitoredItem */
     UA_fakeSleep((UA_UInt32)publishingInterval + 1);
 
-    UA_Server_run_iterate(server, true);
+    UA_Server_run_iterate(server, false);
     countNotificationReceived = 0;
     retval = UA_Client_run_iterate(client, 1);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
@@ -1016,11 +1356,11 @@ START_TEST(Client_subscription_statusChange) {
 
     /* Send publish requests and receive them on the server side */
     UA_Client_run_iterate(client, 1);
-    UA_Server_run_iterate(server, true);
+    UA_Server_run_iterate(server, false);
 
     /* Server sends a StatusChange notification */
     UA_fakeSleep((UA_UInt32)response.revisedPublishingInterval + 1);
-    UA_Server_run_iterate(server, true);
+    UA_Server_run_iterate(server, false);
 
     /* Client receives the StatusChange */
     UA_Client_run_iterate(client, 1);
@@ -1081,7 +1421,7 @@ START_TEST(Client_subscription_writeBurst) {
 
     UA_fakeSleep((UA_UInt32)publishingInterval + 1);
 
-    UA_Server_run_iterate(server, true);
+    UA_Server_run_iterate(server, false);
     retval = UA_Client_run_iterate(client, 1);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
@@ -1091,7 +1431,7 @@ START_TEST(Client_subscription_writeBurst) {
         retval = UA_Client_writeValueAttribute_async(client, myIntegerNodeId, &attr.value,
                                                      NULL, NULL, NULL);
         ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
-        UA_Server_run_iterate(server, true);
+        UA_Server_run_iterate(server, false);
         UA_Client_run_iterate(client, 1);
         UA_fakeSleep(2);
     } while(UA_DateTime_nowMonotonic() - origTime < 1 * UA_DATETIME_SEC);
@@ -1199,9 +1539,9 @@ START_TEST(Client_subscription_detach) {
 
     /* Let the subscription run its course */
     UA_fakeSleep((UA_UInt32)publishingInterval + 1);
-    UA_Server_run_iterate(server, true);
+    UA_Server_run_iterate(server, false);
     UA_fakeSleep((UA_UInt32)publishingInterval + 1);
-    UA_Server_run_iterate(server, true);
+    UA_Server_run_iterate(server, false);
 
     /* run the server in an independent thread again */
     running = true;
@@ -1241,20 +1581,20 @@ START_TEST(Client_subscription_without_notification) {
     running = false;
     THREAD_JOIN(server_thread);
 
-    UA_Server_run_iterate(server, true);
+    UA_Server_run_iterate(server, false);
     retval = UA_Client_run_iterate(client, 1);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
 
     notificationReceived = false;
     UA_fakeSleep((UA_UInt32)publishingInterval + 1);
-    UA_Server_run_iterate(server, true);
+    UA_Server_run_iterate(server, false);
     retval = UA_Client_run_iterate(client, 1);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(notificationReceived, true);
 
     notificationReceived = false;
     UA_fakeSleep((UA_UInt32)publishingInterval + 1);
-    UA_Server_run_iterate(server, true);
+    UA_Server_run_iterate(server, false);
     retval = UA_Client_run_iterate(client, 1);
     ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
     ck_assert_uint_eq(notificationReceived, false);
@@ -1369,21 +1709,21 @@ START_TEST(Client_subscription_async_sub) {
 
     while(!hasMon) {
         UA_Client_run_iterate(client, 1);
-        UA_Server_run_iterate(server, true);
+        UA_Server_run_iterate(server, false);
     }
 
     UA_fakeSleep((UA_UInt32)publishingInterval + 1);
-    UA_Server_run_iterate(server, true);
+    UA_Server_run_iterate(server, false);
     UA_Client_run_iterate(client, 1);
 
-    UA_Server_run_iterate(server, true);
+    UA_Server_run_iterate(server, false);
     UA_Client_run_iterate(client, 1);
 
     ck_assert_uint_eq(notificationReceived, true);
     ck_assert_uint_eq(countNotificationReceived, 1);
 
     UA_fakeSleep((UA_UInt32)publishingInterval + 1);
-    UA_Server_run_iterate(server, true);
+    UA_Server_run_iterate(server, false);
 
     notificationReceived = false;
     UA_Client_run_iterate(client, 1);
@@ -1391,7 +1731,7 @@ START_TEST(Client_subscription_async_sub) {
     ck_assert_uint_eq(countNotificationReceived, 2);
 
     UA_fakeSleep((UA_UInt32)publishingInterval + 1);
-    UA_Server_run_iterate(server, true);
+    UA_Server_run_iterate(server, false);
 
     notificationReceived = false;
     UA_Client_run_iterate(client, 1);
@@ -1399,7 +1739,7 @@ START_TEST(Client_subscription_async_sub) {
     ck_assert_uint_eq(countNotificationReceived, 3);
 
     UA_fakeSleep((UA_UInt32)publishingInterval + 1);
-    UA_Server_run_iterate(server, true);
+    UA_Server_run_iterate(server, false);
 
     notificationReceived = false;
     UA_Client_run_iterate(client, 1);
@@ -1407,7 +1747,7 @@ START_TEST(Client_subscription_async_sub) {
     ck_assert_uint_eq(countNotificationReceived, 4);
 
     UA_fakeSleep((UA_UInt32)publishingInterval + 1);
-    UA_Server_run_iterate(server, true);
+    UA_Server_run_iterate(server, false);
 
     notificationReceived = false;
     UA_Client_run_iterate(client, 1);
@@ -1422,7 +1762,7 @@ START_TEST(Client_subscription_async_sub) {
     ck_assert_uint_lt(client->config.outStandingPublishRequests, 10);
     ck_assert_uint_eq(inactivityCallbackCalled, false);
 
-    UA_Client_run_iterate(client, (UA_UInt16)cc->timeout);
+    UA_Client_run_iterate(client, 0);
     ck_assert_uint_eq(inactivityCallbackCalled, true);
     ck_assert_uint_eq(sessState, UA_SESSIONSTATE_CREATED);
 
@@ -1459,12 +1799,12 @@ START_TEST(Client_subscription_reconnect) {
     THREAD_JOIN(server_thread);
 
     while(!hasMon) {
-        UA_Server_run_iterate(server, true);
+        UA_Server_run_iterate(server, false);
         UA_Client_run_iterate(client, 1);
     }
 
     UA_fakeSleep((UA_UInt32)publishingInterval + 1);
-    UA_Server_run_iterate(server, true);
+    UA_Server_run_iterate(server, false);
 
     countNotificationReceived = 0;
 
@@ -1492,7 +1832,7 @@ START_TEST(Client_subscription_reconnect) {
     while(!notificationReceived) {
         UA_fakeSleep((UA_UInt32)publishingInterval + 1);
         UA_Client_run_iterate(client, 1);
-        UA_Server_run_iterate(server, true);
+        UA_Server_run_iterate(server, false);
     }
 
     ck_assert_uint_eq(notificationReceived, true);
@@ -1670,6 +2010,27 @@ START_TEST(Client_methodcall) {
                             1, &input, &outputSize, &output);
     ck_assert_uint_eq(retval, UA_STATUSCODE_BADSUBSCRIPTIONIDINVALID);
     UA_Variant_clear(&input);
+
+    /* The method callback must not trust its mutable OutputArguments metadata.
+     * Removing the concrete property makes the Call service allocate a result
+     * array with the inherited metadata size. */
+    retval = UA_Client_deleteNode(
+        client,
+        UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_GETMONITOREDITEMS_OUTPUTARGUMENTS),
+        true);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_Variant_init(&input);
+    subId = response.subscriptionId;
+    UA_Variant_setScalarCopy(&input, &subId, &UA_TYPES[UA_TYPES_UINT32]);
+    outputSize = 0;
+    output = NULL;
+    retval = UA_Client_call(client, UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER),
+                            UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_GETMONITOREDITEMS),
+                            1, &input, &outputSize, &output);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_BADINTERNALERROR);
+    UA_Array_delete(output, outputSize, &UA_TYPES[UA_TYPES_VARIANT]);
+    UA_Variant_clear(&input);
 #endif
 
     UA_Client_disconnect(client);
@@ -1677,6 +2038,240 @@ START_TEST(Client_methodcall) {
 }
 END_TEST
 #endif /* UA_ENABLE_METHODCALLS */
+
+/* The retransmission tests stop the server thread and drive the server and
+ * the client from the test thread. */
+static void
+stopServerThread(void) {
+    running = false;
+    THREAD_JOIN(server_thread);
+}
+
+static void
+startServerThread(void) {
+    running = true;
+    THREAD_CREATE(server_thread, serverloop);
+}
+
+typedef struct {
+    UA_Boolean received;
+    UA_PublishResponse response;
+} RetransmissionResponse;
+
+static void
+retransmissionResponseCallback(UA_Client *client, void *context,
+                               UA_UInt32 requestId, void *response) {
+    RetransmissionResponse *received = (RetransmissionResponse*)context;
+    ck_assert(!received->received);
+    ck_assert_uint_eq(UA_PublishResponse_copy((UA_PublishResponse*)response,
+                                             &received->response), UA_STATUSCODE_GOOD);
+    received->received = true;
+}
+
+static UA_Subscription *
+createRetransmissionSubscription(UA_Client *client) {
+    UA_CreateSubscriptionRequest request = UA_CreateSubscriptionRequest_default();
+    /* Publishing is driven explicitly while the server thread is stopped. */
+    request.requestedPublishingInterval = 60000;
+    UA_CreateSubscriptionResponse response =
+        UA_Client_Subscriptions_create(client, request, NULL, NULL, NULL);
+    ck_assert_uint_eq(response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    UA_UInt32 subId = response.subscriptionId;
+    UA_CreateSubscriptionResponse_clear(&response);
+
+    UA_NodeId nodeId = UA_NODEID_NUMERIC(1, 90000 + subId);
+    UA_UInt32 value = 0;
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    UA_Variant_setScalar(&attr.value, &value, &UA_TYPES[UA_TYPES_UINT32]);
+    ck_assert_uint_eq(UA_Server_addVariableNode(server, nodeId,
+        UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES), UA_QUALIFIEDNAME(1, "Retransmission"),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE), attr, NULL, NULL),
+        UA_STATUSCODE_GOOD);
+    UA_MonitoredItemCreateRequest item = UA_MonitoredItemCreateRequest_default(nodeId);
+    item.requestedParameters.samplingInterval = 0;
+    UA_MonitoredItemCreateResult result = UA_Client_MonitoredItems_createDataChange(
+        client, subId, UA_TIMESTAMPSTORETURN_NEITHER, item, NULL, NULL, NULL);
+    ck_assert_uint_eq(result.statusCode, UA_STATUSCODE_GOOD);
+    UA_MonitoredItemCreateResult_clear(&result);
+
+    UA_LOCK(&server->serviceMutex);
+    UA_Subscription *sub = getSubscriptionById(server, subId);
+    UA_UNLOCK(&server->serviceMutex);
+    ck_assert_ptr_ne(sub, NULL);
+    return sub;
+}
+
+static void
+queueRetransmissionPublish(UA_Client *client, UA_Subscription *sub,
+                           UA_PublishRequest *request, RetransmissionResponse *received) {
+    memset(received, 0, sizeof(*received));
+    ck_assert_uint_eq(sub->session->responseQueueSize, 0);
+    ck_assert_uint_eq(__UA_Client_AsyncService(client, request,
+        &UA_TYPES[UA_TYPES_PUBLISHREQUEST], retransmissionResponseCallback,
+        &UA_TYPES[UA_TYPES_PUBLISHRESPONSE], received, NULL), UA_STATUSCODE_GOOD);
+    for(unsigned i = 0; i < 1000 && sub->session->responseQueueSize == 0; i++) {
+        UA_Server_run_iterate(server, false);
+        ck_assert_uint_eq(UA_Client_run_iterate(client, 1), UA_STATUSCODE_GOOD);
+    }
+    ck_assert(!received->received);
+    ck_assert_uint_eq(sub->session->responseQueueSize, 1);
+}
+
+static void
+receiveRetransmissionPublish(UA_Client *client, UA_Subscription *sub,
+                             RetransmissionResponse *received) {
+    UA_LOCK(&server->serviceMutex);
+    UA_Subscription_publish(server, sub);
+    UA_UNLOCK(&server->serviceMutex);
+    for(unsigned i = 0; i < 1000 && !received->received; i++) {
+        UA_Server_run_iterate(server, false);
+        ck_assert_uint_eq(UA_Client_run_iterate(client, 1), UA_STATUSCODE_GOOD);
+    }
+    ck_assert(received->received);
+    ck_assert_uint_eq(received->response.responseHeader.serviceResult, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(received->response.subscriptionId, sub->subscriptionId);
+}
+
+static void
+checkRetransmissionValue(const UA_NotificationMessage *message, UA_UInt32 value) {
+    ck_assert_uint_eq(message->notificationDataSize, 1);
+    const UA_ExtensionObject *eo = &message->notificationData[0];
+    ck_assert_uint_eq(eo->encoding, UA_EXTENSIONOBJECT_DECODED);
+    ck_assert_ptr_eq(eo->content.decoded.type, &UA_TYPES[UA_TYPES_DATACHANGENOTIFICATION]);
+    const UA_DataChangeNotification *data =
+        (const UA_DataChangeNotification*)eo->content.decoded.data;
+    ck_assert_uint_eq(data->monitoredItemsSize, 1);
+    const UA_Variant *v = &data->monitoredItems[0].value.value;
+    ck_assert(UA_Variant_hasScalarType(v, &UA_TYPES[UA_TYPES_UINT32]));
+    ck_assert_uint_eq(*(UA_UInt32*)v->data, value);
+}
+
+static UA_PublishResponse
+publishRetransmissionValue(UA_Client *client, UA_Subscription *sub, UA_UInt32 value) {
+    UA_Variant variant;
+    UA_Variant_setScalar(&variant, &value, &UA_TYPES[UA_TYPES_UINT32]);
+    ck_assert_uint_eq(UA_Server_writeValue(server,
+        UA_NODEID_NUMERIC(1, 90000 + sub->subscriptionId), variant), UA_STATUSCODE_GOOD);
+    UA_PublishRequest request;
+    UA_PublishRequest_init(&request);
+    RetransmissionResponse received;
+    queueRetransmissionPublish(client, sub, &request, &received);
+    receiveRetransmissionPublish(client, sub, &received);
+    checkRetransmissionValue(&received.response.notificationMessage, value);
+    UA_fakeSleep(1); /* Distinguish publication times across subscriptions. */
+    return received.response;
+}
+
+static void
+checkRepublishedValue(UA_Client *client, UA_Subscription *sub, UA_UInt32 sequence,
+                      UA_StatusCode expected) {
+    UA_RepublishRequest request;
+    UA_RepublishRequest_init(&request);
+    request.subscriptionId = sub->subscriptionId;
+    request.retransmitSequenceNumber = sequence;
+    UA_RepublishResponse response;
+    UA_RepublishResponse_init(&response);
+    __UA_Client_Service(client, &request, &UA_TYPES[UA_TYPES_REPUBLISHREQUEST],
+                        &response, &UA_TYPES[UA_TYPES_REPUBLISHRESPONSE]);
+    ck_assert_uint_eq(response.responseHeader.serviceResult, expected);
+    if(expected == UA_STATUSCODE_GOOD) {
+        ck_assert_uint_eq(response.notificationMessage.sequenceNumber, sequence);
+        checkRetransmissionValue(&response.notificationMessage, sequence);
+    }
+    UA_RepublishResponse_clear(&response);
+}
+
+/* Overflow evicts the oldest retained message, for the session-wide limit and
+ * for the per-subscription limit of 256 messages. */
+START_TEST(Client_retransmissionEvictsOldest) {
+    const UA_UInt32 limits[] = {3, 1, 0};
+    const UA_UInt32 counts[] = {8, 8, 260};
+    const size_t perSubscriptionLimit = 256;
+    stopServerThread();
+    UA_Server_getConfig(server)->maxRetransmissionQueueSize = limits[_i];
+    startServerThread();
+    UA_Client *client = newConnectedClient();
+    UA_Client_getConfig(client)->outStandingPublishRequests = 0;
+    UA_Subscription *sub = createRetransmissionSubscription(client);
+    stopServerThread();
+
+    UA_UInt32 count = counts[_i];
+    size_t limit = limits[_i] ? limits[_i] : perSubscriptionLimit;
+    size_t retained = 0;
+    for(UA_UInt32 sequence = 1; sequence <= count; sequence++) {
+        UA_PublishResponse response = publishRetransmissionValue(client, sub, sequence);
+        retained = sequence > limit ? limit : sequence;
+        ck_assert_uint_eq(response.notificationMessage.sequenceNumber, sequence);
+        ck_assert_uint_eq(response.availableSequenceNumbersSize, retained);
+        for(size_t i = 0; i < retained; i++)
+            ck_assert_uint_eq(response.availableSequenceNumbers[i],
+                              sequence - retained + 1 + i);
+        ck_assert_uint_eq(sub->session->totalRetransmissionQueueSize, retained);
+        UA_PublishResponse_clear(&response);
+    }
+
+    startServerThread();
+    UA_UInt32 oldest = count - (UA_UInt32)retained + 1;
+    checkRepublishedValue(client, sub, count, UA_STATUSCODE_GOOD);
+    checkRepublishedValue(client, sub, oldest, UA_STATUSCODE_GOOD);
+    checkRepublishedValue(client, sub, oldest - 1, UA_STATUSCODE_BADMESSAGENOTAVAILABLE);
+    checkRepublishedValue(client, sub, 1, UA_STATUSCODE_BADMESSAGENOTAVAILABLE);
+    stopServerThread();
+
+    /* An acknowledgement frees one entry; duplicates and unknown numbers do not. */
+    UA_SubscriptionAcknowledgement acks[] = {
+        {sub->subscriptionId, count}, {sub->subscriptionId, count},
+        {sub->subscriptionId, count + 100}
+    };
+    UA_PublishRequest request;
+    UA_PublishRequest_init(&request);
+    request.subscriptionAcknowledgements = acks;
+    request.subscriptionAcknowledgementsSize = 3;
+    RetransmissionResponse received;
+    queueRetransmissionPublish(client, sub, &request, &received);
+    sub->currentKeepAliveCount = sub->maxKeepAliveCount;
+    receiveRetransmissionPublish(client, sub, &received);
+    ck_assert_uint_eq(received.response.resultsSize, 3);
+    ck_assert_uint_eq(received.response.results[0], UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(received.response.results[1], UA_STATUSCODE_BADSEQUENCENUMBERUNKNOWN);
+    ck_assert_uint_eq(received.response.results[2], UA_STATUSCODE_BADSEQUENCENUMBERUNKNOWN);
+    ck_assert_uint_eq(received.response.availableSequenceNumbersSize, retained - 1);
+    ck_assert_uint_eq(received.response.notificationMessage.notificationDataSize, 0);
+    UA_PublishResponse_clear(&received.response);
+    startServerThread();
+    UA_Client_disconnect(client);
+    UA_Client_delete(client);
+} END_TEST
+
+START_TEST(Client_retransmissionOldestAcrossSubscriptions) {
+    stopServerThread();
+    UA_Server_getConfig(server)->maxRetransmissionQueueSize = 4;
+    startServerThread();
+    UA_Client *client = newConnectedClient();
+    UA_Client_getConfig(client)->outStandingPublishRequests = 0;
+    UA_Subscription *first = createRetransmissionSubscription(client);
+    UA_Subscription *second = createRetransmissionSubscription(client);
+    stopServerThread();
+
+    /* The oldest message is in the subscription with the newest tail. */
+    UA_Subscription *order[] = {first, second, second, first, second, first};
+    UA_UInt32 values[] = {1, 1, 2, 2, 3, 3};
+    for(size_t i = 0; i < 6; i++) {
+        UA_PublishResponse response = publishRetransmissionValue(client, order[i], values[i]);
+        UA_PublishResponse_clear(&response);
+    }
+    ck_assert_uint_eq(first->session->totalRetransmissionQueueSize, 4);
+    startServerThread();
+    checkRepublishedValue(client, first, 1, UA_STATUSCODE_BADMESSAGENOTAVAILABLE);
+    checkRepublishedValue(client, second, 1, UA_STATUSCODE_BADMESSAGENOTAVAILABLE);
+    checkRepublishedValue(client, first, 2, UA_STATUSCODE_GOOD);
+    checkRepublishedValue(client, second, 2, UA_STATUSCODE_GOOD);
+    checkRepublishedValue(client, first, 3, UA_STATUSCODE_GOOD);
+    checkRepublishedValue(client, second, 3, UA_STATUSCODE_GOOD);
+    UA_Client_disconnect(client);
+    UA_Client_delete(client);
+} END_TEST
 
 static Suite* testSuite_Client(void) {
     Suite *s = suite_create("Client Subscription");
@@ -1693,6 +2288,7 @@ static Suite* testSuite_Client(void) {
     tcase_add_test(tc_client, Client_subscription_createDataChanges_negativeInterval);
     tcase_add_test(tc_client, Client_subscription_modifyMonitoredItem);
     tcase_add_test(tc_client, Client_subscription_createDataChanges_async);
+    tcase_add_test(tc_client, Client_monitoredItems_delete_resultsSizeMismatch);
     tcase_add_test(tc_client, Client_subscription_keepAlive);
     tcase_add_test(tc_client, Client_subscription_priority);
     tcase_add_test(tc_client, Client_subscription_without_notification);
@@ -1703,12 +2299,36 @@ static Suite* testSuite_Client(void) {
     tcase_add_test(tc_client, Client_subscription_writeBurst);
     suite_add_tcase(s,tc_client);
 
+    TCase *tc_callbackLifetime = tcase_create("Notification Callback Lifetime");
+    tcase_add_checked_fixture(tc_callbackLifetime, setup, teardown);
+    tcase_add_test(tc_callbackLifetime,
+                   Client_notification_callback_clears_subscription);
+    tcase_add_test(tc_callbackLifetime,
+                   Client_inactivity_callback_clears_subscription);
+    suite_add_tcase(s, tc_callbackLifetime);
+
+    TCase *tc_deleteCallbackLifetime = tcase_create("Delete Callback Lifetime");
+    tcase_add_checked_fixture(tc_deleteCallbackLifetime, setup, teardown);
+    tcase_add_test(tc_deleteCallbackLifetime,
+                   Client_delete_callback_clears_subscriptions);
+    tcase_add_test(tc_deleteCallbackLifetime,
+                   Client_monitoreditem_delete_callback_clears_subscriptions);
+    tcase_add_test(tc_deleteCallbackLifetime,
+                   Client_monitoreditem_create_callback_clears_subscriptions);
+    suite_add_tcase(s, tc_deleteCallbackLifetime);
+
 #ifdef UA_ENABLE_METHODCALLS
     TCase *tc_client2 = tcase_create("Client Subscription + Method Call of GetMonitoredItmes");
     tcase_add_checked_fixture(tc_client2, setup, teardown);
     tcase_add_test(tc_client2, Client_methodcall);
     suite_add_tcase(s,tc_client2);
 #endif
+
+    TCase *tc_retransmission = tcase_create("Retransmission queue");
+    tcase_add_checked_fixture(tc_retransmission, setup, teardown);
+    tcase_add_loop_test(tc_retransmission, Client_retransmissionEvictsOldest, 0, 3);
+    tcase_add_test(tc_retransmission, Client_retransmissionOldestAcrossSubscriptions);
+    suite_add_tcase(s, tc_retransmission);
 
     return s;
 }

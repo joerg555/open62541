@@ -44,6 +44,8 @@ typedef struct {
     void             *sessionHandle; /* pointer assigned in userland-callback */
     UA_NodeId         sessionId;
     UA_String         clientUserIdOfSession;
+    UA_UserTokenType  userTokenType;
+    UA_ByteString     userCertificate; /* Full certificate for identity comparison */
     UA_UInt32         maxRequestMessageSize;
     UA_UInt32         maxResponseMessageSize;
     UA_Double         timeout; /* in ms */
@@ -53,7 +55,7 @@ typedef struct {
     UA_UInt16         availableContinuationPoints;
     ContinuationPoint *continuationPoints;
 
-    UA_KeyValueMap *attributes;
+    UA_KeyValueMap attributes;
 
     /* Localization information */
     size_t localeIdsSize;

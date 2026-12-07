@@ -89,8 +89,16 @@ set(test_plugin_sources
     ${PROJECT_SOURCE_DIR}/tests/testing-plugins/testing_networklayers.c
     )
 
+if(UNIX)
+    list(APPEND test_plugin_sources ${PROJECT_SOURCE_DIR}/plugins/ua_log_syslog.c)
+endif()
+
 if(${CMAKE_SYSTEM_NAME} STREQUAL "Linux")
     list(APPEND test_plugin_sources ${PROJECT_SOURCE_DIR}/arch/eventloop_posix_eth.c)
+endif()
+
+if(UA_ENABLE_JSON_ENCODING)
+    list(APPEND test_plugin_sources ${PROJECT_SOURCE_DIR}/plugins/ua_config_json.c)
 endif()
 
 if(UA_ENABLE_MQTT)
@@ -275,6 +283,10 @@ endif()
 
 # Test Server
 
+if(UA_ENABLE_JSON_ENCODING)
+    ua_add_test(server/check_server_config_json.c)
+endif()
+
 ua_add_test(server/check_accesscontrol.c)
 ua_add_test(server/check_services_view.c)
 ua_add_test(server/check_services_attributes.c)
@@ -309,6 +321,7 @@ if(UA_ENABLE_SUBSCRIPTIONS)
 if(UA_ENABLE_SUBSCRIPTIONS_EVENTS)
     ua_add_test(server/check_subscription_events.c)
     ua_add_test(server/check_subscription_event_filter.c)
+    ua_add_test(server/check_subscription_event_filter_cast.c)
 endif()
 endif()
 
@@ -320,6 +333,7 @@ if(UA_ENABLE_HISTORIZING)
 endif()
 
 ua_add_test(server/check_session.c)
+ua_add_test(server/check_session_authtoken_rng.c)
 ua_add_test(server/check_server.c)
 ua_add_test(server/check_server_jobs.c)
 ua_add_test(server/check_server_userspace.c)
@@ -327,6 +341,17 @@ ua_add_test(server/check_node_inheritance.c)
 
 if(UA_ENABLE_SUBSCRIPTIONS)
     ua_add_test(server/check_local_monitored_item.c)
+endif()
+
+if(UA_ENABLE_DISCOVERY AND UA_ENABLE_DISCOVERY_MULTICAST AND NOT WIN32)
+    ua_add_test(server/check_findservers_on_network.c)
+    if(UA_ENABLE_MALLOC_SINGLETON)
+        ua_add_test(server/check_discovery_mdns_alloc.c)
+        target_include_directories(check_discovery_mdns_alloc PRIVATE
+                                   "${PROJECT_BINARY_DIR}/src_generated/mdnsd")
+    endif()
+    target_include_directories(check_findservers_on_network PRIVATE
+                               "${PROJECT_BINARY_DIR}/src_generated/mdnsd")
 endif()
 
 if(UA_ENABLE_PUBSUB)
@@ -432,6 +457,7 @@ endif()
 if(UA_ENABLE_ENCRYPTION)
     ua_add_test(client/check_client_encryption.c)
     ua_add_test(encryption/check_crl_validation.c)
+    ua_add_test(encryption/check_ca_chain.c)
 
     if(UA_ENABLE_ENCRYPTION_OPENSSL OR UA_ENABLE_ENCRYPTION_MBEDTLS)
         ua_add_test(client/check_client_authentication.c)
@@ -448,6 +474,7 @@ if(UA_ENABLE_ENCRYPTION_MBEDTLS)
     ua_add_test(encryption/check_encryption_basic128rsa15.c)
     ua_add_test(encryption/check_encryption_basic256.c)
     ua_add_test(encryption/check_encryption_basic256sha256.c)
+    ua_add_test(encryption/check_encryption_basic256sha256_with_config.c)
     ua_add_test(encryption/check_encryption_aes128sha256rsaoaep.c)
     ua_add_test(encryption/check_encryption_aes256sha256rsapss.c)
     ua_add_test(encryption/check_username_connect_none.c)
@@ -463,11 +490,15 @@ if(UA_ENABLE_ENCRYPTION_OPENSSL OR UA_ENABLE_ENCRYPTION_LIBRESSL)
     ua_add_test(encryption/check_encryption_basic128rsa15.c)
     ua_add_test(encryption/check_encryption_basic256.c)
     ua_add_test(encryption/check_encryption_basic256sha256.c)
+    ua_add_test(encryption/check_encryption_basic256sha256_with_config.c)
     ua_add_test(encryption/check_encryption_aes128sha256rsaoaep.c)
     ua_add_test(encryption/check_encryption_aes256sha256rsapss.c)
     ua_add_test(encryption/check_encryption_key_password.c)
     ua_add_test(encryption/check_cert_generation.c)
     ua_add_test(encryption/check_username_connect_none.c)
+    ua_add_test(encryption/check_hmac_verify_constanttime.c)
+    target_include_directories(check_hmac_verify_constanttime PRIVATE
+                               ${PROJECT_SOURCE_DIR}/plugins/crypto/openssl)
 endif()
 
 # Tests for Nodeset Compiler

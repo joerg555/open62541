@@ -15,6 +15,7 @@
 #include "ua_types_encoding_json.h"
 
 #include <float.h>
+#include <limits.h>
 #include <math.h>
 
 #include "../deps/itoa.h"
@@ -495,10 +496,14 @@ ENCODE_JSON(String) {
     if(!src->data)
         return writeChars(ctx, "null", 4);
 
-    if(src->length == 0)
-        return writeJsonQuote(ctx) | writeJsonQuote(ctx);
+    status ret = UA_STATUSCODE_GOOD;
+    if(src->length == 0) {
+        ret |= writeJsonQuote(ctx);
+        ret |= writeJsonQuote(ctx);
+        return ret;
+    }
 
-    UA_StatusCode ret = writeJsonQuote(ctx);
+    ret |= writeJsonQuote(ctx);
 
     const unsigned char *str = src->data;
     const unsigned char *pos = str;
@@ -1060,8 +1065,12 @@ ENCODE_JSON(Variant) {
     /* If type is 0 (NULL) the Variant contains a NULL value and the containing
      * JSON object shall be omitted or replaced by the JSON literal ‘null’ (when
      * an element of a JSON array). */
-    if(!src->type)
-        return writeJsonObjStart(ctx) | writeJsonObjEnd(ctx);
+    status ret = UA_STATUSCODE_GOOD;
+    if(!src->type) {
+        ret |= writeJsonObjStart(ctx);
+        ret |= writeJsonObjEnd(ctx);
+        return ret;
+    }
 
     /* Set the content type in the encoding mask */
     const UA_Boolean isBuiltin = (src->type->typeKind <= UA_DATATYPEKIND_DIAGNOSTICINFO);
@@ -1076,7 +1085,7 @@ ENCODE_JSON(Variant) {
     if(src->type == &UA_TYPES[UA_TYPES_VARIANT] && !isArray)
         wrapEO = true;
 
-    status ret = writeJsonObjStart(ctx);
+    ret = writeJsonObjStart(ctx);
 
     /* Write the type NodeId */
     if(ctx->useReversible) {
@@ -2006,7 +2015,7 @@ DECODE_JSON(DateTime) {
     if(tokenSize == 0 || tokenData[tokenSize-1] != 'Z')
         return UA_STATUSCODE_BADDECODINGERROR;
 
-    struct mytm dts;
+    struct musl_tm dts;
     memset(&dts, 0, sizeof(dts));
 
     size_t pos = 0;
@@ -2074,7 +2083,7 @@ DECODE_JSON(DateTime) {
     dts.tm_sec = (UA_UInt16)sec;
 
     /* Compute the seconds since the Unix epoch */
-    long long sinceunix = __tm_to_secs(&dts);
+    long long sinceunix = musl_tm_to_secs(&dts);
 
     /* Are we within the range that can be represented? */
     long long sinceunix_min =
@@ -2274,6 +2283,8 @@ Array_decodeJsonUnwrapExtensionObject(ParseCtx *ctx, void **dst, const UA_DataTy
     ctx->index++; /* Go to first array member */
 
     /* Allocate memory */
+    if(length > SIZE_MAX / type->memSize)
+        return UA_STATUSCODE_BADDECODINGERROR;
     *dst = UA_calloc(length, type->memSize);
     if(*dst == NULL)
         return UA_STATUSCODE_BADOUTOFMEMORY;
@@ -2712,6 +2723,8 @@ Array_decodeJson(ParseCtx *ctx, void **dst, const UA_DataType *type) {
     }
 
     /* Allocate memory */
+    if(length > SIZE_MAX / type->memSize)
+        return UA_STATUSCODE_BADDECODINGERROR;
     *dst = UA_calloc(length, type->memSize);
     if(*dst == NULL)
         return UA_STATUSCODE_BADOUTOFMEMORY;
@@ -2825,6 +2838,10 @@ tokenize(ParseCtx *ctx, const UA_ByteString *src, size_t tokensSize) {
      * have needed */
     if(r.error == CJ5_ERROR_OVERFLOW &&
        tokensSize != r.num_tokens) {
+#if SIZE_MAX <= UINT_MAX
+        if((size_t)r.num_tokens > SIZE_MAX / sizeof(cj5_token))
+            return UA_STATUSCODE_BADDECODINGERROR;
+#endif
         ctx->tokens = (cj5_token*)
             UA_malloc(sizeof(cj5_token) * r.num_tokens);
         if(!ctx->tokens)

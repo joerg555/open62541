@@ -627,6 +627,8 @@ UA_Client_Service_write(UA_Client *client, const UA_WriteRequest request) {
 /*
  * Historical Access Service Set
  * ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ */
+#ifdef UA_ENABLE_HISTORIZING
+
 static UA_INLINE UA_THREADSAFE UA_HistoryReadResponse
 UA_Client_Service_historyRead(UA_Client *client,
                               const UA_HistoryReadRequest request) {
@@ -646,6 +648,8 @@ UA_Client_Service_historyUpdate(UA_Client *client,
         &response, &UA_TYPES[UA_TYPES_HISTORYUPDATERESPONSE]);
     return response;
 }
+
+#endif
 
 /*
  * Method Service Set
@@ -779,8 +783,8 @@ UA_Client_Service_queryNext(UA_Client *client,
                             const UA_QueryNextRequest request) {
     UA_QueryNextResponse response;
     __UA_Client_Service(
-        client, &request, &UA_TYPES[UA_TYPES_QUERYFIRSTREQUEST],
-        &response, &UA_TYPES[UA_TYPES_QUERYFIRSTRESPONSE]);
+        client, &request, &UA_TYPES[UA_TYPES_QUERYNEXTREQUEST],
+        &response, &UA_TYPES[UA_TYPES_QUERYNEXTRESPONSE]);
     return response;
 }
 

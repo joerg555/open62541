@@ -30,10 +30,21 @@ const char * UA_DECODEKEY_DS_TYPE = "Type";
 
 /* -- json encoding/decoding -- */
 static UA_StatusCode writeJsonKey_UA_String(CtxJson *ctx, UA_String *in) {
-    UA_STACKARRAY(char, out, in->length + 1);
+    char stackOut[256];
+    char *out = stackOut;
+    if(in->length >= sizeof(stackOut)) {
+        if(in->length == SIZE_MAX)
+            return UA_STATUSCODE_BADOUTOFMEMORY;
+        out = (char*)UA_malloc(in->length + 1);
+        if(!out)
+            return UA_STATUSCODE_BADOUTOFMEMORY;
+    }
     memcpy(out, in->data, in->length);
     out[in->length] = 0;
-    return writeJsonKey(ctx, out);
+    UA_StatusCode res = writeJsonKey(ctx, out);
+    if(out != stackOut)
+        UA_free(out);
+    return res;
 }
 
 static UA_StatusCode
@@ -284,6 +295,9 @@ DataSetPayload_decodeJsonInternal(ParseCtx *ctx, void* dsmP, const UA_DataType *
     /* The number of key-value pairs */
     UA_assert(ctx->tokens[ctx->index].size % 2 == 0);
     size_t length = (size_t)(ctx->tokens[ctx->index].size) / 2;
+
+    if(length > UA_UINT16_MAX)
+        return UA_STATUSCODE_BADDECODINGERROR;
 
     UA_String *fieldNames = (UA_String*)UA_calloc(length, sizeof(UA_String));
     if(!fieldNames)

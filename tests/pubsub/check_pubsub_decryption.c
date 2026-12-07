@@ -10,6 +10,7 @@
 #include <open62541/server_pubsub.h>
 
 #include "ua_pubsub.h"
+#include "pubsub_test_helpers.h"
 #include "ua_server_internal.h"
 
 #include <check.h>
@@ -64,8 +65,7 @@ setup(void) {
     UA_PubSubConnectionConfig connectionConfig;
     memset(&connectionConfig, 0, sizeof(UA_PubSubConnectionConfig));
     connectionConfig.name = UA_STRING("UADP Connection");
-    UA_NetworkAddressUrlDataType networkAddressUrl = {
-        UA_STRING_NULL, UA_STRING("opc.udp://224.0.0.22:4840/")};
+    UA_NetworkAddressUrlDataType networkAddressUrl = UA_PUBSUB_TEST_NETWORKADDRESSURL(UA_PUBSUB_TEST_UDP_MULTICAST_URL_4840);
     UA_Variant_setScalar(&connectionConfig.address, &networkAddressUrl,
                          &UA_TYPES[UA_TYPES_NETWORKADDRESSURLDATATYPE]);
     connectionConfig.transportProfileUri =
@@ -331,11 +331,8 @@ END_TEST
 START_TEST(DecodeAndVerifyEncryptedNetworkMessage) {
     UA_FieldMetaData *fields = newReaderGroupWithSecurity(
         UA_MESSAGESECURITYMODE_SIGNANDENCRYPT);
-    UA_PubSubConnection *connection =
-        UA_PubSubConnection_findConnectionbyId(server, connectionId);
-    if(!connection) {
-        ck_assert(false);
-    }
+    UA_ReaderGroup *readerGroup = UA_ReaderGroup_findRGbyId(server, readerGroupId);
+    ck_assert(readerGroup != NULL);
 
     const char * msg_enc = MSG_HEADER MSG_PAYLOAD_ENC MSG_SIG;
 
@@ -349,7 +346,7 @@ START_TEST(DecodeAndVerifyEncryptedNetworkMessage) {
 
     size_t currentPosition = 0;
     UA_StatusCode rv = decodeNetworkMessage(server, &buffer, &currentPosition,
-                                            &msg, connection);
+                                            &msg, readerGroup);
     ck_assert(rv == UA_STATUSCODE_GOOD);
 
     const char * msg_dec_exp = MSG_HEADER MSG_PAYLOAD_DEC;
@@ -370,11 +367,8 @@ END_TEST
 START_TEST(InvalidSignature) {
     UA_FieldMetaData *fields = newReaderGroupWithSecurity(
         UA_MESSAGESECURITYMODE_SIGNANDENCRYPT);
-    UA_PubSubConnection *connection =
-        UA_PubSubConnection_findConnectionbyId(server, connectionId);
-    if(!connection) {
-        ck_assert(false);
-    }
+    UA_ReaderGroup *readerGroup = UA_ReaderGroup_findRGbyId(server, readerGroupId);
+    ck_assert(readerGroup != NULL);
 
     const char * msg_enc = MSG_HEADER MSG_PAYLOAD_ENC MSG_SIG_INVALID;
 
@@ -388,7 +382,7 @@ START_TEST(InvalidSignature) {
     size_t currentPosition = 0;
 
     UA_StatusCode rv = decodeNetworkMessage(server, &buffer, &currentPosition,
-                                            &msg, connection);
+                                            &msg, readerGroup);
     ck_assert(rv == UA_STATUSCODE_BADSECURITYCHECKSFAILED);
 
     UA_NetworkMessage_clear(&msg);
@@ -400,14 +394,37 @@ START_TEST(InvalidSignature) {
 }
 END_TEST
 
+START_TEST(ShortSignedNetworkMessage) {
+    UA_FieldMetaData *fields = newReaderGroupWithSecurity(
+        UA_MESSAGESECURITYMODE_SIGNANDENCRYPT);
+    UA_ReaderGroup *readerGroup = UA_ReaderGroup_findRGbyId(server, readerGroupId);
+    ck_assert_ptr_ne(readerGroup, NULL);
+
+    UA_ByteString buffer;
+    buffer.length = (sizeof(MSG_HEADER) - 1) / 2;
+    buffer.data = hexstr_to_char(MSG_HEADER);
+
+    UA_NetworkMessage msg;
+    memset(&msg, 0, sizeof(UA_NetworkMessage));
+
+    size_t currentPosition = 0;
+
+    UA_StatusCode rv = decodeNetworkMessage(server, &buffer, &currentPosition,
+                                            &msg, readerGroup);
+    ck_assert(rv == UA_STATUSCODE_BADSECURITYCHECKSFAILED);
+
+    UA_NetworkMessage_clear(&msg);
+
+    UA_free(fields);
+    free(buffer.data);
+}
+END_TEST
+
 START_TEST(InvalidSecurityModeInsufficientSig) {
         UA_FieldMetaData *fields = newReaderGroupWithSecurity(
             UA_MESSAGESECURITYMODE_NONE);
-        UA_PubSubConnection *connection =
-            UA_PubSubConnection_findConnectionbyId(server, connectionId);
-        if(!connection) {
-            ck_assert(false);
-        }
+        UA_ReaderGroup *readerGroup = UA_ReaderGroup_findRGbyId(server, readerGroupId);
+        ck_assert(readerGroup != NULL);
 
         const char * msg_enc = MSG_HEADER MSG_PAYLOAD_ENC MSG_SIG;
 
@@ -421,7 +438,7 @@ START_TEST(InvalidSecurityModeInsufficientSig) {
         size_t currentPosition = 0;
 
         UA_StatusCode rv = decodeNetworkMessage(server, &buffer, &currentPosition,
-                                                &msg, connection);
+                                                &msg, readerGroup);
         ck_assert(rv == UA_STATUSCODE_BADSECURITYMODEINSUFFICIENT);
 
         UA_NetworkMessage_clear(&msg);
@@ -436,11 +453,8 @@ END_TEST
 START_TEST(InvalidSecurityModeRejectedSig) {
     UA_FieldMetaData *fields = newReaderGroupWithSecurity(
             UA_MESSAGESECURITYMODE_SIGNANDENCRYPT);
-    UA_PubSubConnection *connection =
-    UA_PubSubConnection_findConnectionbyId(server, connectionId);
-    if(!connection) {
-        ck_assert(false);
-    }
+    UA_ReaderGroup *readerGroup = UA_ReaderGroup_findRGbyId(server, readerGroupId);
+    ck_assert(readerGroup != NULL);
     const char * msg_unenc = MSG_HEADER_NO_SEC MSG_PAYLOAD_DEC;
 
     UA_ByteString buffer;
@@ -453,7 +467,7 @@ START_TEST(InvalidSecurityModeRejectedSig) {
     size_t currentPosition = 0;
 
     UA_StatusCode rv = decodeNetworkMessage(server, &buffer, &currentPosition,
-                                            &msg, connection);
+                                            &msg, readerGroup);
     ck_assert(rv == UA_STATUSCODE_BADSECURITYMODEREJECTED);
 
     UA_NetworkMessage_clear(&msg);
@@ -492,6 +506,7 @@ main(void) {
     TCase *tc_pubsub_subscribe_invalid_sig = tcase_create("PubSub Subscribe Invalid Signature");
     tcase_add_checked_fixture(tc_pubsub_subscribe_invalid_sig, setup, teardown);
     tcase_add_test(tc_pubsub_subscribe_invalid_sig, InvalidSignature);
+    tcase_add_test(tc_pubsub_subscribe_invalid_sig, ShortSignedNetworkMessage);
 
     TCase *tc_pubsub_subscribe_invalid_securitymode =
         tcase_create("PubSub Subscribe Invalid SecurityMode");

@@ -77,7 +77,7 @@ typedef struct {
     STACK_OF(X509) *      skTrusted;
     STACK_OF(X509_CRL) *  skCrls; /* Revocation list*/
 
-    UA_CertificateVerification *cv;
+    const UA_Logger *logging;
 } CertContext;
 
 static UA_StatusCode
@@ -107,7 +107,7 @@ UA_CertContext_Init (CertContext * context, UA_CertificateVerification *cv) {
     UA_ByteString_init (&context->revocationListFolder);
     UA_ByteString_init (&context->rejectedListFolder);
 
-    context->cv = cv;
+    context->logging = cv->logging;
 
     return UA_CertContext_sk_Init (context);
 }
@@ -127,7 +127,7 @@ UA_CertificateVerification_clear (UA_CertificateVerification * cv) {
     UA_ByteString_clear (&context->rejectedListFolder);
 
     UA_CertContext_sk_free (context);
-    context->cv = NULL;
+    context->logging = NULL;
     UA_free (context);
 
     memset(cv, 0, sizeof(UA_CertificateVerification));
@@ -291,7 +291,7 @@ UA_ReloadCertFromFolder (CertContext * ctx) {
     UA_ByteString_init (&strCert);
 
     if (ctx->trustListFolder.length > 0) {
-        UA_LOG_INFO(ctx->cv->logging, UA_LOGCATEGORY_SERVER, "Reloading the trust-list");
+        UA_LOG_INFO(ctx->logging, UA_LOGCATEGORY_SERVER, "Reloading the trust-list");
 
         sk_X509_pop_free (ctx->skTrusted, X509_free);
         ctx->skTrusted = sk_X509_new_null();
@@ -312,22 +312,26 @@ UA_ReloadCertFromFolder (CertContext * ctx) {
             }
             ret = UA_loadCertFromFile (certFile, &strCert);
             if (ret != UA_STATUSCODE_GOOD) {
-                UA_LOG_INFO(ctx->cv->logging, UA_LOGCATEGORY_SERVER,
+                UA_LOG_INFO(ctx->logging, UA_LOGCATEGORY_SERVER,
                             "Failed to load the certificate file %s", certFile);
                 continue;  /* continue or return ? */
             }
             if (UA_skTrusted_Cert2X509 (&strCert, 1, ctx) != UA_STATUSCODE_GOOD) {
-                UA_LOG_INFO (ctx->cv->logging, UA_LOGCATEGORY_SERVER,
+                UA_LOG_INFO (ctx->logging, UA_LOGCATEGORY_SERVER,
                             "Failed to decode the certificate file %s", certFile);
                 UA_ByteString_clear (&strCert);
                 continue;  /* continue or return ? */
             }
             UA_ByteString_clear (&strCert);
         }
+        for (i = 0; i < numCertificates; i++) {
+            free(dirlist[i]);
+        }
+        free(dirlist);
     }
 
     if (ctx->issuerListFolder.length > 0) {
-        UA_LOG_INFO(ctx->cv->logging, UA_LOGCATEGORY_SERVER, "Reloading the issuer-list");
+        UA_LOG_INFO(ctx->logging, UA_LOGCATEGORY_SERVER, "Reloading the issuer-list");
 
         sk_X509_pop_free (ctx->skIssue, X509_free);
         ctx->skIssue = sk_X509_new_null();
@@ -347,22 +351,26 @@ UA_ReloadCertFromFolder (CertContext * ctx) {
             }
             ret = UA_loadCertFromFile (certFile, &strCert);
             if (ret != UA_STATUSCODE_GOOD) {
-                UA_LOG_INFO (ctx->cv->logging, UA_LOGCATEGORY_SERVER,
+                UA_LOG_INFO (ctx->logging, UA_LOGCATEGORY_SERVER,
                             "Failed to load the certificate file %s", certFile);
                 continue;  /* continue or return ? */
             }
             if (UA_skIssuer_Cert2X509 (&strCert, 1, ctx) != UA_STATUSCODE_GOOD) {
-                UA_LOG_INFO (ctx->cv->logging, UA_LOGCATEGORY_SERVER,
+                UA_LOG_INFO (ctx->logging, UA_LOGCATEGORY_SERVER,
                             "Failed to decode the certificate file %s", certFile);
                 UA_ByteString_clear (&strCert);
                 continue;  /* continue or return ? */
             }
             UA_ByteString_clear (&strCert);
         }
+        for (i = 0; i < numCertificates; i++) {
+            free(dirlist[i]);
+        }
+        free(dirlist);
     }
 
     if (ctx->revocationListFolder.length > 0) {
-        UA_LOG_INFO(ctx->cv->logging, UA_LOGCATEGORY_SERVER, "Reloading the revocation-list");
+        UA_LOG_INFO(ctx->logging, UA_LOGCATEGORY_SERVER, "Reloading the revocation-list");
 
         sk_X509_CRL_pop_free (ctx->skCrls, X509_CRL_free);
         ctx->skCrls = sk_X509_CRL_new_null();
@@ -382,18 +390,22 @@ UA_ReloadCertFromFolder (CertContext * ctx) {
             }
             ret = UA_loadCertFromFile (certFile, &strCert);
             if (ret != UA_STATUSCODE_GOOD) {
-                UA_LOG_INFO (ctx->cv->logging, UA_LOGCATEGORY_SERVER,
+                UA_LOG_INFO (ctx->logging, UA_LOGCATEGORY_SERVER,
                             "Failed to load the revocation file %s", certFile);
                 continue;  /* continue or return ? */
             }
             if (UA_skCrls_Cert2X509 (&strCert, 1, ctx) != UA_STATUSCODE_GOOD) {
-                UA_LOG_INFO (ctx->cv->logging, UA_LOGCATEGORY_SERVER,
+                UA_LOG_INFO (ctx->logging, UA_LOGCATEGORY_SERVER,
                             "Failed to decode the revocation file %s", certFile);
                 UA_ByteString_clear (&strCert);
                 continue;  /* continue or return ? */
             }
             UA_ByteString_clear (&strCert);
         }
+        for (i = 0; i < numCertificates; i++) {
+            free(dirlist[i]);
+        }
+        free(dirlist);
     }
 
     ret = UA_STATUSCODE_GOOD;
@@ -517,7 +529,7 @@ openSSLCheckRevoked(CertContext *ctx, X509 *cert) {
     int size = sk_X509_CRL_num(ctx->skCrls);
 
     if(size == 0) {
-        UA_LOG_WARNING(ctx->cv->logging, UA_LOGCATEGORY_SECURITYPOLICY,
+        UA_LOG_WARNING(ctx->logging, UA_LOGCATEGORY_SECURITYPOLICY,
                        "Zero revocation lists have been loaded. "
                        "This seems intentional - omitting the check.");
         return UA_STATUSCODE_GOOD;
@@ -687,7 +699,7 @@ UA_CertificateVerification_Verify(const UA_CertificateVerification *cv,
        ctx->rejectedListFolder.length > 0) {
             char rejectedFileName[256] = {0};
             UA_ByteString thumbprint;
-            UA_ByteString_allocBuffer(&thumbprint, UA_SHA1_LENGTH);
+            UA_ByteString_init(&thumbprint);
             if(UA_Openssl_X509_GetCertificateThumbprint(certificate, &thumbprint, true) == UA_STATUSCODE_GOOD) {
                 static const char hex2char[] = "0123456789ABCDEF";
                 for(size_t pos = 0, namePos = 0; pos < thumbprint.length; pos++) {
@@ -856,8 +868,8 @@ UA_GetCertificate_ExpirationDate(UA_DateTime *expiryDateTime,
     ASN1_TIME_to_tm(not_after, &dtTime);
     X509_free(x509);
 
-    struct mytm dateTime;
-    memset(&dateTime, 0, sizeof(struct mytm));
+    struct musl_tm dateTime;
+    memset(&dateTime, 0, sizeof(struct musl_tm));
     dateTime.tm_year = dtTime.tm_year;
     dateTime.tm_mon = dtTime.tm_mon;
     dateTime.tm_mday = dtTime.tm_mday;
@@ -865,7 +877,7 @@ UA_GetCertificate_ExpirationDate(UA_DateTime *expiryDateTime,
     dateTime.tm_min = dtTime.tm_min;
     dateTime.tm_sec = dtTime.tm_sec;
 
-    long long sec_epoch = __tm_to_secs(&dateTime);
+    long long sec_epoch = musl_tm_to_secs(&dateTime);
     *expiryDateTime = UA_DATETIME_UNIX_EPOCH;
     *expiryDateTime += sec_epoch * UA_DATETIME_SEC;
     return UA_STATUSCODE_GOOD;

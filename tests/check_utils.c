@@ -3,12 +3,44 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 #include <open62541/client.h>
+#include <open62541/plugin/log_stdout.h>
+#include <open62541/plugin/log_syslog.h>
 
 #include "ua_util_internal.h"
+#include <dtoa.h>
 
 #include <stdlib.h>
+#include <math.h>
+#include <stdarg.h>
 
 #include "check.h"
+
+static void
+logMessage(const UA_Logger *logger, UA_LogCategory category, const char *message, ...) {
+    va_list args;
+    va_start(args, message);
+    logger->log(logger->context, UA_LOGLEVEL_INFO, category, message, args);
+    va_end(args);
+}
+
+START_TEST(logInvalidCategory) {
+    static const UA_Int32 categories[] = {-1, UA_INT32_MAX};
+    logMessage(UA_Log_Stdout, (UA_LogCategory)categories[_i],
+               "Testing an out-of-range log category");
+#if defined(__linux__) || defined(__unix__)
+    UA_Logger syslogger = UA_Log_Syslog();
+    logMessage(&syslogger, (UA_LogCategory)categories[_i],
+               "Testing an out-of-range log category");
+#endif
+} END_TEST
+
+/* vs2008 does not have INFINITY and NAN defined */
+#ifndef INFINITY
+# define INFINITY ((UA_Double)(DBL_MAX+DBL_MAX))
+#endif
+#ifndef NAN
+# define NAN ((UA_Double)(INFINITY-INFINITY))
+#endif
 
 START_TEST(EndpointUrl_split) {
     UA_String hostname = UA_STRING_NULL;
@@ -199,6 +231,42 @@ START_TEST(readNumber) {
 
     ck_assert_uint_eq(UA_readNumber((UA_Byte*)"123456789", 9, &result), 9);
     ck_assert_uint_eq(result, 123456789);
+}
+END_TEST
+
+
+START_TEST(doubleToString) {
+    char buffer[256];
+
+    const double number_13_37 = 13.37;
+    const unsigned length_13_37 = dtoa(number_13_37, buffer);
+    buffer[length_13_37] = 0;
+    ck_assert_str_eq(buffer, "13.37");
+
+    const double number_neg_13_37 = -13.37;
+    const unsigned length_neg_13_37 = dtoa(number_neg_13_37, buffer);
+    buffer[length_neg_13_37] = 0;
+    ck_assert_str_eq(buffer, "-13.37");
+
+    const double number_inf = INFINITY;
+    const unsigned length_inf = dtoa(number_inf, buffer);
+    buffer[length_inf] = 0;
+    ck_assert_str_eq(buffer, "inf");
+
+    const double number_neginf = -INFINITY;
+    const unsigned length_neginf = dtoa(number_neginf, buffer);
+    buffer[length_neginf] = 0;
+    ck_assert_str_eq(buffer, "-inf");
+
+    const double number_nan = NAN;
+    const unsigned length_nan = dtoa(number_nan, buffer);
+    buffer[length_nan] = 0;
+    ck_assert_str_eq(buffer, "nan");
+
+    const double number_negnan = -NAN;
+    const unsigned length_negnan = dtoa(number_negnan, buffer);
+    buffer[length_negnan] = 0;
+    ck_assert_str_eq(buffer, "nan");
 }
 END_TEST
 
@@ -592,6 +660,30 @@ START_TEST(kvmContain) {
     UA_KeyValueMap_delete(kvm);
 } END_TEST
 
+/* UA_KeyValueMap_clear() must leave the map in a state that can be reused
+ * through UA_KeyValueMap_set() without operating on the freed array. */
+START_TEST(kvmClearThenReuse) {
+    UA_KeyValueMap kvm = UA_KEYVALUEMAP_NULL;
+
+    UA_UInt16 value_1 = 1;
+    UA_KeyValueMap_setScalar(&kvm, UA_QUALIFIEDNAME(0, "value-1"), (void *)&value_1,
+                             &UA_TYPES[UA_TYPES_UINT16]);
+    ck_assert_uint_eq(kvm.mapSize, 1);
+
+    UA_KeyValueMap_clear(&kvm);
+    ck_assert_uint_eq(kvm.mapSize, 0);
+    ck_assert_ptr_eq(kvm.map, NULL);
+
+    UA_UInt16 value_2 = 2;
+    UA_StatusCode res =
+        UA_KeyValueMap_setScalar(&kvm, UA_QUALIFIEDNAME(0, "value-2"), (void *)&value_2,
+                                 &UA_TYPES[UA_TYPES_UINT16]);
+    ck_assert_uint_eq(res, UA_STATUSCODE_GOOD);
+    ck_assert(UA_KeyValueMap_contains(&kvm, UA_QUALIFIEDNAME(0, "value-2")));
+
+    UA_KeyValueMap_clear(&kvm);
+} END_TEST
+
 START_TEST(kvmRemove) {
     UA_KeyValueMap *kvm = UA_KeyValueMap_new();
 
@@ -652,8 +744,10 @@ static Suite* testSuite_Utils(void) {
     TCase *tc_utils = tcase_create("Utils");
     tcase_add_test(tc_utils, readNumber);
     tcase_add_test(tc_utils, readNumberWithBase);
+    tcase_add_test(tc_utils, doubleToString);
     tcase_add_test(tc_utils, StatusCode_msg);
     tcase_add_test(tc_utils, stringCompare);
+    tcase_add_loop_test(tc_utils, logInvalidCategory, 0, 2);
     suite_add_tcase(s,tc_utils);
 
 
@@ -674,6 +768,7 @@ static Suite* testSuite_Utils(void) {
 
     TCase *tc3 = tcase_create("test keyvaluemap");
     tcase_add_test(tc3, kvmContain);
+    tcase_add_test(tc3, kvmClearThenReuse);
     tcase_add_test(tc3, kvmRemove);
     tcase_add_test(tc3, kvmMerge);
     suite_add_tcase(s, tc3);

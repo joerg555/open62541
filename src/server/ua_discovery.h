@@ -44,7 +44,7 @@ typedef struct {
 
 #ifdef UA_ENABLE_DISCOVERY_MULTICAST
 
-#include "mdnsd/libmdnsd/mdnsd.h"
+#include "mdnsd.h"
 #define UA_MAXMDNSRECVSOCKETS 8
 
 /**
@@ -88,6 +88,7 @@ struct UA_DiscoveryManager {
 
     LIST_HEAD(, registeredServer_list_entry) registeredServers;
     size_t registeredServersSize;
+    size_t maxRegisteredServers;
     UA_Server_registerServerCallback registerServerCallback;
     void* registerServerCallbackData;
 

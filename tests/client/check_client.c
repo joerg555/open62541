@@ -102,6 +102,46 @@ START_TEST(ClientConfig_Copy){
 }
 END_TEST
 
+START_TEST(ClientConfig_CopyOwnedMembers){
+    UA_ClientConfig srcConfig;
+    UA_ClientConfig dstConfig;
+    memset(&srcConfig, 0, sizeof(srcConfig));
+    memset(&dstConfig, 0, sizeof(dstConfig));
+
+    srcConfig.endpointUrl = UA_STRING_ALLOC("opc.tcp://example:4840");
+    srcConfig.applicationUri = UA_STRING_ALLOC("urn:example:application");
+    srcConfig.authSecurityPolicyUri = UA_STRING_ALLOC("urn:example:auth-policy");
+    srcConfig.sessionName = UA_STRING_ALLOC("copied-session");
+    srcConfig.userTokenPolicy.policyId = UA_STRING_ALLOC("username-policy");
+    srcConfig.userTokenPolicy.securityPolicyUri =
+        UA_STRING_ALLOC("urn:example:user-policy");
+    srcConfig.noSession = true;
+    srcConfig.noReconnect = true;
+    srcConfig.noNewSession = true;
+
+    UA_StatusCode retval = UA_ClientConfig_copy(&srcConfig, &dstConfig);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert(UA_String_equal(&srcConfig.endpointUrl, &dstConfig.endpointUrl));
+    ck_assert(UA_String_equal(&srcConfig.applicationUri, &dstConfig.applicationUri));
+    ck_assert(UA_String_equal(&srcConfig.authSecurityPolicyUri,
+                              &dstConfig.authSecurityPolicyUri));
+    ck_assert(UA_String_equal(&srcConfig.sessionName, &dstConfig.sessionName));
+    ck_assert(UA_String_equal(&srcConfig.userTokenPolicy.policyId,
+                              &dstConfig.userTokenPolicy.policyId));
+    ck_assert(UA_String_equal(&srcConfig.userTokenPolicy.securityPolicyUri,
+                              &dstConfig.userTokenPolicy.securityPolicyUri));
+    ck_assert_ptr_ne(srcConfig.endpointUrl.data, dstConfig.endpointUrl.data);
+    ck_assert_ptr_ne(srcConfig.userTokenPolicy.policyId.data,
+                     dstConfig.userTokenPolicy.policyId.data);
+    ck_assert(dstConfig.noSession);
+    ck_assert(dstConfig.noReconnect);
+    ck_assert(dstConfig.noNewSession);
+
+    UA_ClientConfig_clear(&srcConfig);
+    UA_ClientConfig_clear(&dstConfig);
+}
+END_TEST
+
 START_TEST(Client_connect) {
     UA_Client *client = UA_Client_new();
     UA_ClientConfig_setDefault(UA_Client_getConfig(client));
@@ -463,11 +503,166 @@ START_TEST(Client_closes_on_server_error) {
 }
 END_TEST
 
+/* Timed callback that advances the fake clock to trigger a timeout */
+static void
+timeoutTriggerCallback(void *application, void *data) {
+    UA_Boolean *fired = (UA_Boolean *)data;
+    if(!*fired) {
+        *fired = true;
+        UA_fakeSleep(10000); /* Advance clock by 10s past any short timeout */
+    }
+}
+
+START_TEST(Client_connectTimeoutRecovery) {
+    /* Reproducer for #7061: when connectSync / activateSessionSync times
+     * out, the channel must not be left in a half-closed (CLOSING) state
+     * that blocks the next connect attempt. */
+    teardown();
+    setup();
+    ck_assert_uint_eq(server->sessionCount, 0);
+
+    UA_Client *client = UA_Client_new();
+    UA_ClientConfig *cconfig = UA_Client_getConfig(client);
+    UA_ClientConfig_setDefault(cconfig);
+
+    /* Connect and disconnect to establish clean CLOSED state */
+    UA_StatusCode retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    UA_Client_disconnect(client);
+    ck_assert(client->channel.state == UA_SECURECHANNELSTATE_CLOSED);
+
+    /* Short timeout: on a remote server this would trigger a timeout
+     * during the handshake. On localhost we use a fake-clock callback
+     * to trigger it artificially. */
+    cconfig->timeout = 100; /* 100ms */
+
+    /* Register a timed callback on the client's event loop. It fires
+     * during the first el->run inside connectSync and advances the
+     * fake clock by 10s, making the timeout check fire. */
+    UA_EventLoop *el = client->config.eventLoop;
+    UA_DateTime now = UA_DateTime_nowMonotonic();
+    UA_Boolean fired = false;
+    UA_UInt64 callbackId;
+    el->addTimedCallback(el, timeoutTriggerCallback, NULL, &fired,
+                         now + UA_DATETIME_MSEC, &callbackId);
+
+    /* Connect attempt should time out (or at least not leave CLOSING) */
+    retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
+    ck_assert(client->channel.state != UA_SECURECHANNELSTATE_CLOSING);
+
+    /* Second connect attempt must work (no stuck CLOSING channel) */
+    cconfig->timeout = 5000;
+    retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(server->sessionCount, 1);
+
+    UA_Variant val;
+    UA_Variant_init(&val);
+    UA_NodeId nodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_STATE);
+    retval = UA_Client_readValueAttribute(client, nodeId, &val);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    UA_Variant_clear(&val);
+
+    UA_Client_delete(client);
+    ck_assert_uint_eq(server->sessionCount, 0);
+}
+END_TEST
+
+START_TEST(Client_activateSessionSameUserAllowed) {
+    ck_assert_uint_eq(server->sessionCount, 0);
+
+    UA_Client *client = UA_Client_new();
+    UA_ClientConfig_setDefault(UA_Client_getConfig(client));
+    UA_StatusCode retval =
+        UA_Client_connectUsername(client, "opc.tcp://localhost:4840", "user1", "password");
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(server->sessionCount, 1);
+
+    /* Re-activate the same Session on a new SecureChannel with the same user */
+    UA_Client_disconnectSecureChannel(client);
+    retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(server->sessionCount, 1);
+
+    UA_Variant val;
+    UA_Variant_init(&val);
+    UA_NodeId nodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER_SERVERSTATUS_STATE);
+    retval = UA_Client_readValueAttribute(client, nodeId, &val);
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    UA_Variant_clear(&val);
+
+    UA_Client_delete(client);
+    ck_assert_uint_eq(server->sessionCount, 0);
+}
+END_TEST
+
+START_TEST(Client_activateSessionUserChangeRejected) {
+    ck_assert_uint_eq(server->sessionCount, 0);
+
+    UA_Client *client = UA_Client_new();
+    UA_ClientConfig_setDefault(UA_Client_getConfig(client));
+    UA_StatusCode retval =
+        UA_Client_connectUsername(client, "opc.tcp://localhost:4840", "user1", "password");
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(server->sessionCount, 1);
+
+    /* Try to re-activate the Session on a new SecureChannel for another user */
+    UA_Client_disconnectSecureChannel(client);
+    retval = UA_Client_connectUsername(client, "opc.tcp://localhost:4840",
+                                       "user2", "password1");
+    ck_assert_uint_eq(retval, UA_STATUSCODE_BADIDENTITYCHANGENOTSUPPORTED);
+    ck_assert_uint_eq(server->sessionCount, 1);
+
+    /* Rejection preserves the identity of the server's original Session.
+     * The 1.4 client discards a rejected Session, so inspect it directly. */
+    UA_LOCK(&server->serviceMutex);
+    UA_Session *session = &LIST_FIRST(&server->sessions)->session;
+    UA_String expectedUser = UA_STRING("user1");
+    ck_assert(UA_String_equal(&session->clientUserIdOfSession, &expectedUser));
+    ck_assert(session->activated);
+    UA_UNLOCK(&server->serviceMutex);
+    UA_Client_delete(client);
+}
+END_TEST
+
+START_TEST(Client_activateSessionAnonymousUserChangeRejected) {
+    ck_assert_uint_eq(server->sessionCount, 0);
+
+    UA_Client *client = UA_Client_new();
+    UA_ClientConfig *config = UA_Client_getConfig(client);
+    UA_ClientConfig_setDefault(config);
+    UA_StatusCode retval = UA_Client_connect(client, "opc.tcp://localhost:4840");
+    ck_assert_uint_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert_uint_eq(server->sessionCount, 1);
+
+    /* Try to re-activate the anonymous Session for a named user. The client
+     * does not select a new UserTokenPolicy for the existing Session. */
+    UA_UserTokenPolicy_clear(&config->userTokenPolicy);
+    for(size_t i = 0; i < client->endpoint.userIdentityTokensSize; i++) {
+        UA_UserTokenPolicy *policy = &client->endpoint.userIdentityTokens[i];
+        if(policy->tokenType == UA_USERTOKENTYPE_USERNAME) {
+            ck_assert_uint_eq(UA_UserTokenPolicy_copy(policy, &config->userTokenPolicy),
+                              UA_STATUSCODE_GOOD);
+            break;
+        }
+    }
+    UA_Client_disconnectSecureChannel(client);
+    retval = UA_Client_connectUsername(client, "opc.tcp://localhost:4840",
+                                       "user1", "password");
+    ck_assert_uint_eq(retval, UA_STATUSCODE_BADIDENTITYCHANGENOTSUPPORTED);
+    ck_assert_uint_eq(server->sessionCount, 1);
+
+    /* The client has no activated Session that it could close */
+    UA_Client_delete(client);
+}
+END_TEST
+
 static Suite* testSuite_Client(void) {
     Suite *s = suite_create("Client");
     TCase *tc_client = tcase_create("Client Basic");
     tcase_add_checked_fixture(tc_client, setup, teardown);
     tcase_add_test(tc_client, ClientConfig_Copy);
+    tcase_add_test(tc_client, ClientConfig_CopyOwnedMembers);
     tcase_add_test(tc_client, Client_connect);
     tcase_add_test(tc_client, Client_connect_username);
     tcase_add_test(tc_client, Client_delete_without_connect);
@@ -485,7 +680,12 @@ static Suite* testSuite_Client(void) {
     tcase_add_test(tc_client_reconnect, Client_reconnect);
     tcase_add_test(tc_client_reconnect, Client_activateSessionClose);
     tcase_add_test(tc_client_reconnect, Client_activateSessionTimeout);
+    tcase_add_test(tc_client_reconnect, Client_connectTimeoutRecovery);
     tcase_add_test(tc_client_reconnect, Client_activateSessionLocaleIds);
+    tcase_add_test(tc_client_reconnect, Client_activateSessionSameUserAllowed);
+    tcase_add_test(tc_client_reconnect, Client_activateSessionUserChangeRejected);
+    tcase_add_test(tc_client_reconnect, Client_activateSessionAnonymousUserChangeRejected);
+
     suite_add_tcase(s,tc_client_reconnect);
     return s;
 }

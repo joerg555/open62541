@@ -29,8 +29,8 @@
 #define STARTTOKENID 1
 
 #ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
-// store the authentication token and session ID so we can help fuzzing by setting
-// these values in the next request automatically
+/* Authentication token used by stateful binary-message fuzz targets. A
+ * CreateSession request updates it for a following request. */
 UA_NodeId unsafe_fuzz_authenticationToken = {0, UA_NODEIDTYPE_NUMERIC, {0}};
 #endif
 
@@ -142,6 +142,8 @@ setBinaryProtocolManagerState(UA_Server *server,
 static void
 deleteServerSecureChannel(UA_BinaryProtocolManager *bpm,
                           UA_SecureChannel *channel) {
+    UA_LOCK_ASSERT(&bpm->server->serviceMutex, 1);
+
     /* Detach the channel from the server list */
     TAILQ_REMOVE(&bpm->channels, (channel_entry*)channel, pointers);
 
@@ -467,6 +469,8 @@ getServicePointers(UA_UInt32 requestTypeId, const UA_DataType **requestType,
 /* HEL -> Open up the connection */
 static UA_StatusCode
 processHEL(UA_Server *server, UA_SecureChannel *channel, const UA_ByteString *msg) {
+    UA_LOCK_ASSERT(&server->serviceMutex, 1);
+
     UA_ConnectionManager *cm = channel->connectionManager;
     if(!cm || (channel->state != UA_SECURECHANNELSTATE_CONNECTED &&
                channel->state != UA_SECURECHANNELSTATE_RHE_SENT))
@@ -480,9 +484,20 @@ processHEL(UA_Server *server, UA_SecureChannel *channel, const UA_ByteString *ms
     if(retval != UA_STATUSCODE_GOOD)
         return retval;
 
-    /* Currently not checked */
-    UA_String_copy(&helloMessage.endpointUrl, &channel->endpointUrl);
+    /* HEL has no fields after the EndpointUrl. */
+    if(offset != msg->length) {
+        UA_String_clear(&helloMessage.endpointUrl);
+        return UA_STATUSCODE_BADDECODINGERROR;
+    }
+    if(helloMessage.endpointUrl.length > 4096) {
+        UA_String_clear(&helloMessage.endpointUrl);
+        return UA_STATUSCODE_BADTCPENDPOINTURLINVALID;
+    }
+
+    retval = UA_String_copy(&helloMessage.endpointUrl, &channel->endpointUrl);
     UA_String_clear(&helloMessage.endpointUrl);
+    if(retval != UA_STATUSCODE_GOOD)
+        return retval;
 
     /* Parameterize the connection. The TcpHelloMessage casts to a
      * TcpAcknowledgeMessage. */
@@ -539,6 +554,8 @@ processHEL(UA_Server *server, UA_SecureChannel *channel, const UA_ByteString *ms
 static UA_StatusCode
 processOPN(UA_Server *server, UA_SecureChannel *channel,
            const UA_UInt32 requestId, const UA_ByteString *msg) {
+    UA_LOCK_ASSERT(&server->serviceMutex, 1);
+
     if(channel->state != UA_SECURECHANNELSTATE_ACK_SENT &&
        channel->state != UA_SECURECHANNELSTATE_OPEN)
         return UA_STATUSCODE_BADINTERNALERROR;
@@ -670,6 +687,8 @@ sendResponse(UA_Server *server, UA_Session *session, UA_SecureChannel *channel,
 UA_StatusCode
 getBoundSession(UA_Server *server, const UA_SecureChannel *channel,
                 const UA_NodeId *token, UA_Session **session) {
+    UA_LOCK_ASSERT(&server->serviceMutex, 1);
+
     UA_DateTime now = UA_DateTime_nowMonotonic();
     UA_SessionHeader *sh;
     SLIST_FOREACH(sh, &channel->sessions, next) {
@@ -710,12 +729,12 @@ processMSGDecoded(UA_Server *server, UA_SecureChannel *channel, UA_UInt32 reques
                   const UA_DataType *requestType, UA_Response *response,
                   const UA_DataType *responseType, UA_Boolean sessionRequired,
                   size_t counterOffset) {
+    UA_LOCK_ASSERT(&server->serviceMutex, 1);
+
     UA_Session anonymousSession;
     UA_Session *session = NULL;
     UA_StatusCode channelRes = UA_STATUSCODE_GOOD;
     UA_ResponseHeader *rh = &response->responseHeader;
-
-    lockServer(server);
 
     /* If it is an unencrypted (#None) channel, only allow the discovery services */
     if(server->config.securityPolicyNoneDiscoveryOnly &&
@@ -740,6 +759,7 @@ processMSGDecoded(UA_Server *server, UA_SecureChannel *channel, UA_UInt32 reques
          * these values in the next request automatically */
         if(requestType == &UA_TYPES[UA_TYPES_CREATESESSIONREQUEST]) {
             UA_CreateSessionResponse *res = &response->createSessionResponse;
+            UA_NodeId_clear(&unsafe_fuzz_authenticationToken);
             UA_NodeId_copy(&res->authenticationToken, &unsafe_fuzz_authenticationToken);
         }
 #endif
@@ -749,7 +769,8 @@ processMSGDecoded(UA_Server *server, UA_SecureChannel *channel, UA_UInt32 reques
     /* Get the Session bound to the SecureChannel (not necessarily activated) */
     if(!UA_NodeId_isNull(&request->requestHeader.authenticationToken)) {
         rh->serviceResult = getBoundSession(server, channel,
-                      &request->requestHeader.authenticationToken, &session);
+                                            &request->requestHeader.authenticationToken,
+                                            &session);
         if(rh->serviceResult != UA_STATUSCODE_GOOD)
             goto send_response;
     }
@@ -807,7 +828,6 @@ processMSGDecoded(UA_Server *server, UA_SecureChannel *channel, UA_UInt32 reques
             Service_Publish(server, session, &request->publishRequest, requestId);
 
         /* Don't send a response */
-        unlockServer(server);
         goto update_statistics;
     }
 #endif
@@ -824,7 +844,6 @@ processMSGDecoded(UA_Server *server, UA_SecureChannel *channel, UA_UInt32 reques
          * statistic. */
         if(UA_LIKELY(finished))
             goto send_response;
-        unlockServer(server);
         goto update_statistics;
     }
 #endif
@@ -834,7 +853,6 @@ processMSGDecoded(UA_Server *server, UA_SecureChannel *channel, UA_UInt32 reques
 
     /* Upon success, send the response. Otherwise a ServiceFault. */
  send_response:
-    unlockServer(server);
     channelRes = sendResponse(server, session, channel,
                               requestId, response, responseType);
 
@@ -861,6 +879,8 @@ processMSGDecoded(UA_Server *server, UA_SecureChannel *channel, UA_UInt32 reques
 static UA_StatusCode
 processMSG(UA_Server *server, UA_SecureChannel *channel,
            UA_UInt32 requestId, const UA_ByteString *msg) {
+    UA_LOCK_ASSERT(&server->serviceMutex, 1);
+
     if(channel->state != UA_SECURECHANNELSTATE_OPEN)
         return UA_STATUSCODE_BADINTERNALERROR;
     /* Decode the nodeid */
@@ -928,10 +948,10 @@ processMSG(UA_Server *server, UA_SecureChannel *channel,
     }
 
 #ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
-    /* Set the authenticationToken from the create session request to help
-     * fuzzing cover more lines */
-    if(!UA_NodeId_isNull(&unsafe_fuzz_authenticationToken) &&
-       !UA_NodeId_isNull(&requestHeader->authenticationToken)) {
+    /* Use the session prepared by the message fuzzer. This also replaces a
+     * null or malformed-but-decodable token so session-required services can
+     * reach their implementations. */
+    if(!UA_NodeId_isNull(&unsafe_fuzz_authenticationToken)) {
         UA_NodeId_clear(&requestHeader->authenticationToken);
         UA_NodeId_copy(&unsafe_fuzz_authenticationToken, &requestHeader->authenticationToken);
     }
@@ -955,6 +975,8 @@ static UA_StatusCode
 processSecureChannelMessage(UA_Server *server, UA_SecureChannel *channel,
                             UA_MessageType messagetype, UA_UInt32 requestId,
                             UA_ByteString *message) {
+    UA_LOCK_ASSERT(&server->serviceMutex, 1);
+
     UA_StatusCode retval = UA_STATUSCODE_GOOD;
     switch(messagetype) {
     case UA_MESSAGETYPE_HEL:
@@ -1013,16 +1035,26 @@ processSecureChannelMessage(UA_Server *server, UA_SecureChannel *channel,
     return retval;
 }
 
-/* remove the first channel that has no session attached */
+/* remove the first channel that has no activated session attached. A
+ * Session created but never activated does not represent an authenticated
+ * client and must not keep its SecureChannel from being reclaimed. */
 static UA_Boolean
 purgeFirstChannelWithoutSession(UA_BinaryProtocolManager *bpm) {
     channel_entry *entry;
     TAILQ_FOREACH(entry, &bpm->channels, pointers) {
-        if(SLIST_FIRST(&entry->channel.sessions))
+        UA_Boolean hasActivatedSession = false;
+        UA_SessionHeader *sh;
+        SLIST_FOREACH(sh, &entry->channel.sessions, next) {
+            if(((UA_Session*)sh)->activated) {
+                hasActivatedSession = true;
+                break;
+            }
+        }
+        if(hasActivatedSession)
             continue;
         UA_LOG_INFO_CHANNEL(bpm->logging, &entry->channel,
                             "Channel was purged since maxSecureChannels was "
-                            "reached and channel had no session attached");
+                            "reached and channel had no activated session attached");
         UA_SecureChannel_shutdown(&entry->channel, UA_SHUTDOWNREASON_PURGE);
         return true;
     }
@@ -1072,6 +1104,8 @@ configServerSecureChannel(void *application, UA_SecureChannel *channel,
 static UA_StatusCode
 createServerSecureChannel(UA_BinaryProtocolManager *bpm, UA_ConnectionManager *cm,
                           uintptr_t connectionId, UA_SecureChannel **outChannel) {
+    UA_LOCK_ASSERT(&bpm->server->serviceMutex, 1);
+
     UA_Server *server = bpm->server;
     UA_ServerConfig *config = &server->config;
 
@@ -1101,6 +1135,15 @@ createServerSecureChannel(UA_BinaryProtocolManager *bpm, UA_ConnectionManager *c
         connConfig.recvBufferSize = 1 << 16; /* 64kB */
     if(connConfig.sendBufferSize == 0)
         connConfig.sendBufferSize = 1 << 16; /* 64kB */
+
+    if(connConfig.localMaxMessageSize == 0)
+        connConfig.localMaxMessageSize = 1 << 29; /* 512 MB */
+    if(connConfig.remoteMaxMessageSize == 0)
+        connConfig.remoteMaxMessageSize = 1 << 29; /* 512 MB */
+    if(connConfig.localMaxChunkCount == 0)
+        connConfig.localMaxChunkCount = 1 << 14; /* 16384 */
+    if(connConfig.remoteMaxChunkCount == 0)
+        connConfig.remoteMaxChunkCount = 1 << 14; /* 16384 */
 
     /* Set up the new SecureChannel */
     UA_SecureChannel_init(&entry->channel);
@@ -1166,14 +1209,24 @@ addDiscoveryUrl(UA_Server *server, const UA_String hostname, UA_UInt16 port) {
     }
 }
 
-/* Callback of a TCP socket (server socket or an active connection) */
-void
-serverNetworkCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
-                      void *application, void **connectionContext,
-                      UA_ConnectionState state,
-                      const UA_KeyValueMap *params,
-                      UA_ByteString msg) {
+/* Callback of a TCP socket (server socket or an active connection).
+ *
+ * The connectionContext points to one of two possible structures. A
+ * double-pointer is used here, so we get re-assign the context to a different
+ * memory location within the callback.
+ *
+ * - The server socket (listening) has an initial NULL context and then gets
+ *   assigned to the appropriate UA_ServerConnection slot.
+ * - The connection socket (active) initially points to the UA_ServerConnection
+ *   slot and then gets assigned to the new SecureChannel instance. */
+static void
+serverNetworkCallbackLocked(UA_ConnectionManager *cm, uintptr_t connectionId,
+                            void *application, void **connectionContext,
+                            UA_ConnectionState state,
+                            const UA_KeyValueMap *params,
+                            UA_ByteString msg) {
     UA_BinaryProtocolManager *bpm = (UA_BinaryProtocolManager*)application;
+    UA_LOCK_ASSERT(&bpm->server->serviceMutex, 1);
 
     /* A server socket that is not yet registered in the server. Register it and
      * set the connection context to the pointer in the
@@ -1216,6 +1269,7 @@ serverNetworkCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
         return;
     }
 
+    /* Either sc or channel applies. See the comment before this function. */
     UA_ServerConnection *sc = (UA_ServerConnection*)*connectionContext;
     UA_SecureChannel *channel = (UA_SecureChannel*)*connectionContext;
     UA_Boolean serverSocket = (sc >= bpm->serverConnections &&
@@ -1307,6 +1361,19 @@ serverNetworkCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
         UA_SecureChannel_sendError(channel, &error);
         UA_SecureChannel_shutdown(channel, UA_SHUTDOWNREASON_ABORT);
     }
+}
+
+void
+serverNetworkCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
+                      void *application, void **connectionContext,
+                      UA_ConnectionState state,
+                      const UA_KeyValueMap *params,
+                      UA_ByteString msg) {
+    UA_BinaryProtocolManager *bpm = (UA_BinaryProtocolManager*)application;
+    lockServer(bpm->server);
+    serverNetworkCallbackLocked(cm, connectionId, application, connectionContext,
+                                state, params, msg);
+    unlockServer(bpm->server);
 }
 
 static UA_StatusCode
@@ -1669,13 +1736,15 @@ UA_Server_removeReverseConnect(UA_Server *server, UA_UInt64 handle) {
     return result;
 }
 
-void
-serverReverseConnectCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
-                             void *application, void **connectionContext,
-                             UA_ConnectionState state, const UA_KeyValueMap *params,
-                             UA_ByteString msg) {
+static void
+serverReverseConnectCallbackLocked(UA_ConnectionManager *cm, uintptr_t connectionId,
+                                   void *application, void **connectionContext,
+                                   UA_ConnectionState state, const UA_KeyValueMap *params,
+                                   UA_ByteString msg) {
     (void)params;
     UA_BinaryProtocolManager *bpm = (UA_BinaryProtocolManager*)application;
+    UA_LOCK_ASSERT(&bpm->server->serviceMutex, 1);
+
     UA_LOG_DEBUG(bpm->logging, UA_LOGCATEGORY_SERVER,
                  "Activity for reverse connect %lu with state %d",
                  (long unsigned)connectionId, state);
@@ -1794,6 +1863,18 @@ serverReverseConnectCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
 
     /* Update the state with the current SecureChannel state */
     setReverseConnectState(bpm->server, context, context->channel->state);
+}
+
+void
+serverReverseConnectCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
+                             void *application, void **connectionContext,
+                             UA_ConnectionState state, const UA_KeyValueMap *params,
+                             UA_ByteString msg) {
+    UA_BinaryProtocolManager *bpm = (UA_BinaryProtocolManager*)application;
+    lockServer(bpm->server);
+    serverReverseConnectCallbackLocked(cm, connectionId, application, connectionContext,
+                                       state, params, msg);
+    unlockServer(bpm->server);
 }
 
 /***************************/

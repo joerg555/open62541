@@ -233,10 +233,6 @@ UA_Openssl_RSA_Private_Decrypt (UA_ByteString *      data,
         return UA_STATUSCODE_BADINVALIDARGUMENT;
     }
 
-    if (privateKey == NULL) {
-        return UA_STATUSCODE_BADINVALIDARGUMENT;
-    }
-
     size_t keySize = (size_t) UA_OpenSSL_RSA_Key_Size (privateKey);
     size_t cipherOffset = 0;
     size_t outOffset = 0;
@@ -641,7 +637,9 @@ UA_OpenSSL_HMAC_SHA256_Verify (const UA_ByteString *     message,
               mac.data, (unsigned int *) &mac.length) == NULL) {
         return UA_STATUSCODE_BADINTERNALERROR;
     }
-    if (UA_ByteString_equal (signature, &mac)) {
+    if (signature->length != mac.length)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    if (UA_constantTimeEqual(signature->data, mac.data, mac.length)) {
         return UA_STATUSCODE_GOOD;
     }
     else {
@@ -948,7 +946,9 @@ UA_OpenSSL_HMAC_SHA1_Verify (const UA_ByteString *     message,
              mac.data, (unsigned int *) &mac.length) == NULL) {
         return UA_STATUSCODE_BADINTERNALERROR;
     }
-    if (UA_ByteString_equal (signature, &mac)) {
+    if (signature->length != mac.length)
+        return UA_STATUSCODE_BADINTERNALERROR;
+    if (UA_constantTimeEqual(signature->data, mac.data, mac.length)) {
         return UA_STATUSCODE_GOOD;
     }
     else {

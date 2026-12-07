@@ -668,8 +668,14 @@ UA_ExtendedNetworkMessageHeader_decodeBinary(const UA_ByteString *src, size_t *o
 
         // promotedFieldsSize: here size in Byte, not the number of objects!
         if(promotedFieldsSize > 0) {
-            // store offset, later compared with promotedFieldsSize
-            size_t offsetEnd = (*offset) + promotedFieldsSize;
+            /* Confine Variants to the declared PromotedFields span. */
+            if(*offset > src->length || promotedFieldsSize > src->length - *offset) {
+                rv = UA_STATUSCODE_BADDECODINGERROR;
+                goto error;
+            }
+            size_t offsetEnd = *offset + promotedFieldsSize;
+            UA_ByteString promotedFields = *src;
+            promotedFields.length = offsetEnd;
 
             unsigned int counter = 0;
             do {
@@ -680,17 +686,20 @@ UA_ExtendedNetworkMessageHeader_decodeBinary(const UA_ByteString *src, size_t *o
                     // set promotedFieldsSize to the number of objects
                     dst->promotedFieldsSize = (UA_UInt16) (counter + 1);
                 } else {
-                    dst->promotedFields = (UA_Variant*)
+                    UA_Variant *fields = (UA_Variant*)
                         UA_realloc(dst->promotedFields,
                                    (size_t) UA_TYPES[UA_TYPES_VARIANT].memSize * (counter + 1));
-                    UA_CHECK_MEM(dst->promotedFields,
-                                 return UA_STATUSCODE_BADOUTOFMEMORY);
+                    if(!fields) {
+                        rv = UA_STATUSCODE_BADOUTOFMEMORY;
+                        goto error;
+                    }
+                    dst->promotedFields = fields;
                     // set promotedFieldsSize to the number of objects
                     dst->promotedFieldsSize = (UA_UInt16) (counter + 1);
                 }
 
                 UA_Variant_init(&dst->promotedFields[counter]);
-                rv = UA_Variant_decodeBinary(src, offset, &dst->promotedFields[counter]);
+                rv = UA_Variant_decodeBinary(&promotedFields, offset, &dst->promotedFields[counter]);
                 UA_CHECK_STATUS(rv, goto error);
 
                 counter++;
@@ -701,8 +710,11 @@ UA_ExtendedNetworkMessageHeader_decodeBinary(const UA_ByteString *src, size_t *o
 
 error:
     if(dst->promotedFields) {
-        UA_free(dst->promotedFields);
+        /* Include the Variant whose decoding failed and any owned members. */
+        UA_Array_delete(dst->promotedFields, dst->promotedFieldsSize,
+                        &UA_TYPES[UA_TYPES_VARIANT]);
         dst->promotedFields = NULL;
+        dst->promotedFieldsSize = 0;
     }
     return rv;
 }
@@ -789,18 +801,26 @@ UA_NetworkMessage_decodePayload(const UA_ByteString *src, size_t *offset, UA_Net
     if(dst->networkMessageType != UA_NETWORKMESSAGE_DATASET)
         return UA_STATUSCODE_BADNOTIMPLEMENTED;
 
-    UA_StatusCode rv;
+    UA_StatusCode rv = UA_STATUSCODE_GOOD;
 
     UA_Byte count = 1;
     if(dst->payloadHeaderEnabled) {
         count = dst->payloadHeader.dataSetPayloadHeader.count;
         if(count > 1) {
             dst->payload.dataSetPayload.sizes = (UA_UInt16 *)UA_Array_new(count, &UA_TYPES[UA_TYPES_UINT16]);
+            UA_CHECK_MEM(dst->payload.dataSetPayload.sizes,
+                         return UA_STATUSCODE_BADOUTOFMEMORY);
             for(UA_Byte i = 0; i < count; i++) {
                 rv = UA_UInt16_decodeBinary(src, offset, &dst->payload.dataSetPayload.sizes[i]);
                 UA_CHECK_STATUS(rv, return rv);
+                if(dst->payload.dataSetPayload.sizes[i] == 0)
+                    return UA_STATUSCODE_BADDECODINGERROR;
             }
         }
+    }
+    if(count == 0) {
+        dst->payload.dataSetPayload.dataSetMessages = NULL;
+        return UA_STATUSCODE_GOOD;
     }
 
     dst->payload.dataSetPayload.dataSetMessages = (UA_DataSetMessage*)
@@ -814,10 +834,15 @@ UA_NetworkMessage_decodePayload(const UA_ByteString *src, size_t *offset, UA_Net
                                             0, customTypes, dsm);
     else {
         for(UA_Byte i = 0; i < count; i++) {
+            size_t dsmBegin = *offset;
             rv = UA_DataSetMessage_decodeBinary(src, offset,
                                                 &dst->payload.dataSetPayload.dataSetMessages[i],
                                                 dst->payload.dataSetPayload.sizes[i], customTypes,
                                                 dsm);
+            UA_CHECK_STATUS(rv, return rv);
+            /* A declared size locates the next DSM, including any padding.
+             * Single DSMs have no declared size and may precede a footer. */
+            *offset = dsmBegin + dst->payload.dataSetPayload.sizes[i];
         }
     }
     UA_CHECK_STATUS(rv, return rv);
@@ -1410,10 +1435,25 @@ UA_DataSetMessage_encodeBinary(const UA_DataSetMessage* src, UA_Byte **bufPos,
     return UA_STATUSCODE_GOOD;
 }
 
+static UA_Boolean
+fieldCountFitsBuffer(const UA_ByteString *src, size_t offset,
+                     UA_UInt16 fieldCount, size_t minFieldSize) {
+    return offset <= src->length &&
+        fieldCount <= (src->length - offset) / minFieldSize;
+}
+
 UA_StatusCode
 UA_DataSetMessage_decodeBinary(const UA_ByteString *src, size_t *offset, UA_DataSetMessage* dst, UA_UInt16 dsmSize, const UA_DataTypeArray *customTypes, UA_DataSetMetaDataType *dsm) {
     size_t initialOffset = *offset;
     memset(dst, 0, sizeof(UA_DataSetMessage));
+    /* Bound all header and field decoders by the declared DSM size. */
+    UA_ByteString bounded = *src;
+    if(initialOffset > src->length || dsmSize > src->length - initialOffset)
+        return UA_STATUSCODE_BADDECODINGERROR;
+    if(dsmSize != 0) {
+        bounded.length = initialOffset + dsmSize;
+        src = &bounded;
+    }
     UA_StatusCode rv = UA_DataSetMessageHeader_decodeBinary(src, offset, &dst->header);
     UA_CHECK_STATUS(rv, return rv);
 
@@ -1427,8 +1467,14 @@ UA_DataSetMessage_decodeBinary(const UA_ByteString *src, size_t *offset, UA_Data
             case UA_FIELDENCODING_VARIANT:
                 rv = UA_UInt16_decodeBinary(src, offset, &dst->data.keyFrameData.fieldCount);
                 UA_CHECK_STATUS(rv, return rv);
+                if(!fieldCountFitsBuffer(src, *offset,
+                                         dst->data.keyFrameData.fieldCount, 1))
+                    return UA_STATUSCODE_BADDECODINGERROR;
                 dst->data.keyFrameData.dataSetFields =
                     (UA_DataValue *)UA_Array_new(dst->data.keyFrameData.fieldCount, &UA_TYPES[UA_TYPES_DATAVALUE]);
+                if(dst->data.keyFrameData.fieldCount > 0 &&
+                   !dst->data.keyFrameData.dataSetFields)
+                    return UA_STATUSCODE_BADOUTOFMEMORY;
                 for(UA_UInt16 i = 0; i < dst->data.keyFrameData.fieldCount; i++) {
                     UA_DataValue_init(&dst->data.keyFrameData.dataSetFields[i]);
                     rv = UA_decodeBinaryInternal(src, offset, &dst->data.keyFrameData.dataSetFields[i].value, &UA_TYPES[UA_TYPES_VARIANT], customTypes);
@@ -1440,8 +1486,14 @@ UA_DataSetMessage_decodeBinary(const UA_ByteString *src, size_t *offset, UA_Data
             case UA_FIELDENCODING_DATAVALUE:
                 rv = UA_UInt16_decodeBinary(src, offset, &dst->data.keyFrameData.fieldCount);
                 UA_CHECK_STATUS(rv, return rv);
+                if(!fieldCountFitsBuffer(src, *offset,
+                                         dst->data.keyFrameData.fieldCount, 1))
+                    return UA_STATUSCODE_BADDECODINGERROR;
                 dst->data.keyFrameData.dataSetFields =
                     (UA_DataValue *)UA_Array_new(dst->data.keyFrameData.fieldCount, &UA_TYPES[UA_TYPES_DATAVALUE]);
+                if(dst->data.keyFrameData.fieldCount > 0 &&
+                   !dst->data.keyFrameData.dataSetFields)
+                    return UA_STATUSCODE_BADOUTOFMEMORY;
                 for(UA_UInt16 i = 0; i < dst->data.keyFrameData.fieldCount; i++) {
                     rv = UA_decodeBinaryInternal(src, offset,
                                                  &dst->data.keyFrameData.dataSetFields[i],
@@ -1451,9 +1503,9 @@ UA_DataSetMessage_decodeBinary(const UA_ByteString *src, size_t *offset, UA_Data
                 break;
             case UA_FIELDENCODING_RAWDATA:
                 dst->data.keyFrameData.rawFields.data = &src->data[*offset];
-                dst->data.keyFrameData.rawFields.length = dsmSize;
-                if(dsmSize == 0){
-                    if(dsm != NULL) {
+                dst->data.keyFrameData.rawFields.length = 0;
+                if(dsmSize == 0) {
+                    if(dsm) {
                         size_t tmpOffset = 0;
                         // calculate the length of the DSM-Payload for a single DSM
                         dst->data.keyFrameData.fieldCount = (UA_UInt16)dsm->fieldsSize;
@@ -1463,6 +1515,8 @@ UA_DataSetMessage_decodeBinary(const UA_ByteString *src, size_t *offset, UA_Data
                             const UA_DataType *type =
                                 UA_findDataTypeWithCustom(&dsm->fields[i].dataType,
                                                           customTypes);
+                            if (!type)
+                                return UA_STATUSCODE_BADTYPEMISMATCH;
                             dst->data.keyFrameData.rawFields.length += type->memSize;
                             UA_STACKARRAY(UA_Byte, value, type->memSize);
                             rv = UA_decodeBinaryInternal(&dst->data.keyFrameData.rawFields,
@@ -1481,14 +1535,20 @@ UA_DataSetMessage_decodeBinary(const UA_ByteString *src, size_t *offset, UA_Data
                         }
                         *offset += tmpOffset;
                     } else {
-                        //TODO calculate the length of the DSM-Payload for a single DSM
-                        //Problem: Size is not set and MetaData information are needed.
-                        //Increase offset to avoid endless chunk loop. Needs to be fixed when
-                        //pubsub security footer and signatur is enabled.
-                        *offset += 1500;
+                        /* A single DSM without explicit size consumes the
+                         * remaining input. Clamp to the buffer instead of
+                         * advancing by an arbitrary fallback amount. */
+                        dst->data.keyFrameData.rawFields.length =
+                            src->length - *offset;
+                        *offset = src->length;
                     }
                 } else {
-                    *offset += (dsmSize - (*offset - initialOffset));
+                    size_t headerSize = *offset - initialOffset;
+                    if(dsmSize < headerSize || initialOffset > src->length ||
+                       dsmSize > src->length - initialOffset)
+                        return UA_STATUSCODE_BADDECODINGERROR;
+                    dst->data.keyFrameData.rawFields.length = dsmSize - headerSize;
+                    *offset = initialOffset + dsmSize;
                 }
                 break;
             default:
@@ -1499,8 +1559,14 @@ UA_DataSetMessage_decodeBinary(const UA_ByteString *src, size_t *offset, UA_Data
             case UA_FIELDENCODING_VARIANT: {
                 rv = UA_UInt16_decodeBinary(src, offset, &dst->data.deltaFrameData.fieldCount);
                 UA_CHECK_STATUS(rv, return rv);
+                if(!fieldCountFitsBuffer(src, *offset,
+                                         dst->data.deltaFrameData.fieldCount, 3))
+                    return UA_STATUSCODE_BADDECODINGERROR;
                 size_t memsize = sizeof(UA_DataSetMessage_DeltaFrameField) * dst->data.deltaFrameData.fieldCount;
                 dst->data.deltaFrameData.deltaFrameFields = (UA_DataSetMessage_DeltaFrameField*)UA_malloc(memsize);
+                if(dst->data.deltaFrameData.fieldCount > 0 &&
+                   !dst->data.deltaFrameData.deltaFrameFields)
+                    return UA_STATUSCODE_BADOUTOFMEMORY;
                 for(UA_UInt16 i = 0; i < dst->data.deltaFrameData.fieldCount; i++) {
                     rv = UA_UInt16_decodeBinary(src, offset, &dst->data.deltaFrameData.deltaFrameFields[i].fieldIndex);
                     UA_CHECK_STATUS(rv, return rv);
@@ -1516,8 +1582,14 @@ UA_DataSetMessage_decodeBinary(const UA_ByteString *src, size_t *offset, UA_Data
             case UA_FIELDENCODING_DATAVALUE: {
                 rv = UA_UInt16_decodeBinary(src, offset, &dst->data.deltaFrameData.fieldCount);
                 UA_CHECK_STATUS(rv, return rv);
+                if(!fieldCountFitsBuffer(src, *offset,
+                                         dst->data.deltaFrameData.fieldCount, 3))
+                    return UA_STATUSCODE_BADDECODINGERROR;
                 size_t memsize = sizeof(UA_DataSetMessage_DeltaFrameField) * dst->data.deltaFrameData.fieldCount;
                 dst->data.deltaFrameData.deltaFrameFields = (UA_DataSetMessage_DeltaFrameField*)UA_malloc(memsize);
+                if(dst->data.deltaFrameData.fieldCount > 0 &&
+                   !dst->data.deltaFrameData.deltaFrameFields)
+                    return UA_STATUSCODE_BADOUTOFMEMORY;
                 for(UA_UInt16 i = 0; i < dst->data.deltaFrameData.fieldCount; i++) {
                     rv = UA_UInt16_decodeBinary(src, offset, &dst->data.deltaFrameData.deltaFrameFields[i].fieldIndex);
                     UA_CHECK_STATUS(rv, return rv);

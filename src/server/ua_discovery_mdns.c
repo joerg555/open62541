@@ -9,12 +9,14 @@
 
 #include "ua_discovery.h"
 #include "ua_server_internal.h"
-
+#include <stdlib.h>
+#include "mdnsd.h"
+#include "inet.h"
 #ifdef UA_ENABLE_DISCOVERY_MULTICAST
 
 #ifndef UA_ENABLE_AMALGAMATION
-#include "mdnsd/libmdnsd/xht.h"
-#include "mdnsd/libmdnsd/sdtxt.h"
+#include "xht.h"
+#include "sdtxt.h"
 #endif
 
 #include "../deps/mp_printf.h"
@@ -236,17 +238,19 @@ UA_DiscoveryManager_removeEntryFromServersOnNetwork(UA_DiscoveryManager *dm,
     return UA_STATUSCODE_GOOD;
 }
 
-static void
+static UA_StatusCode
 mdns_append_path_to_url(UA_String *url, const char *path) {
     size_t pathLen = strlen(path);
-    size_t newUrlLen = url->length + pathLen; //size of the new url string incl. the path 
-    /* todo: malloc may fail: return a statuscode */
+    size_t newUrlLen = url->length + pathLen; //size of the new url string incl. the path
     char *newUrl = (char *)UA_malloc(url->length + pathLen);
+    if(!newUrl)
+        return UA_STATUSCODE_BADOUTOFMEMORY;
     memcpy(newUrl, url->data, url->length);
     memcpy(newUrl + url->length, path, pathLen);
     UA_String_clear(url);
     url->length = newUrlLen;
     url->data = (UA_Byte *) newUrl;
+    return UA_STATUSCODE_GOOD;
 }
 
 static void
@@ -267,6 +271,7 @@ setTxt(UA_DiscoveryManager *dm, const struct resource *r,
                 if (!entry->pathTmp) {
                     UA_LOG_ERROR(dm->logging, UA_LOGCATEGORY_SERVER,
                                  "Cannot alloc memory for mDNS srv path");
+                    xht_free(x);
                     return;
                 }
                 memcpy(entry->pathTmp, path, pathLen);
@@ -274,7 +279,11 @@ setTxt(UA_DiscoveryManager *dm, const struct resource *r,
             }
         } else {
             /* SRV already there and discovery URL set. Add path to discovery URL */
-            mdns_append_path_to_url(&entry->serverOnNetwork.discoveryUrl, path);
+            UA_StatusCode res =
+                mdns_append_path_to_url(&entry->serverOnNetwork.discoveryUrl, path);
+            if(res != UA_STATUSCODE_GOOD)
+                UA_LOG_ERROR(dm->logging, UA_LOGCATEGORY_SERVER,
+                             "Cannot append the path to the discovery url. Out of memory.");
         }
     }
 
@@ -287,16 +296,31 @@ setTxt(UA_DiscoveryManager *dm, const struct resource *r,
         }
 
         /* set capabilities */
-        entry->serverOnNetwork.serverCapabilitiesSize = capsCount;
         entry->serverOnNetwork.serverCapabilities =
             (UA_String *) UA_Array_new(capsCount, &UA_TYPES[UA_TYPES_STRING]);
+        if(!entry->serverOnNetwork.serverCapabilities) {
+            UA_LOG_ERROR(dm->logging, UA_LOGCATEGORY_SERVER,
+                         "Cannot alloc memory for mDNS capabilities");
+            xht_free(x);
+            return;
+        }
+        entry->serverOnNetwork.serverCapabilitiesSize = capsCount;
 
         for(size_t i = 0; i < capsCount; i++) {
             char *nextStr = strchr(caps, ',');
             size_t len = nextStr ? (size_t) (nextStr - caps) : strlen(caps);
-            entry->serverOnNetwork.serverCapabilities[i].length = len;
-            /* todo: malloc may fail: return a statuscode */
             entry->serverOnNetwork.serverCapabilities[i].data = (UA_Byte*)UA_malloc(len);
+            if(!entry->serverOnNetwork.serverCapabilities[i].data) {
+                UA_LOG_ERROR(dm->logging, UA_LOGCATEGORY_SERVER,
+                             "Cannot alloc memory for mDNS capabilities");
+                UA_Array_delete(entry->serverOnNetwork.serverCapabilities,
+                                capsCount, &UA_TYPES[UA_TYPES_STRING]);
+                entry->serverOnNetwork.serverCapabilities = NULL;
+                entry->serverOnNetwork.serverCapabilitiesSize = 0;
+                xht_free(x);
+                return;
+            }
+            entry->serverOnNetwork.serverCapabilities[i].length = len;
             memcpy(entry->serverOnNetwork.serverCapabilities[i].data, caps, len);
             if(nextStr)
                 caps = nextStr + 1;
@@ -329,9 +353,8 @@ setSrv(UA_DiscoveryManager *dm, const struct resource *r,
                      "Cannot allocate char for discovery url. Out of memory.");
         return;
     }
-
     mp_snprintf(newUrl, 10 + srvNameLen + 8, "opc.tcp://%.*s:%d", (int) srvNameLen,
-                r->known.srv.name, r->known.srv.port);
+             r->known.srv.name, r->known.srv.port);
 
     entry->serverOnNetwork.discoveryUrl = UA_String_fromChars(newUrl);
     UA_LOG_INFO(dm->logging, UA_LOGCATEGORY_SERVER,
@@ -341,7 +364,11 @@ setSrv(UA_DiscoveryManager *dm, const struct resource *r,
     UA_free(newUrl);
 
     if(entry->pathTmp) {
-        mdns_append_path_to_url(&entry->serverOnNetwork.discoveryUrl, entry->pathTmp);
+        UA_StatusCode res =
+            mdns_append_path_to_url(&entry->serverOnNetwork.discoveryUrl, entry->pathTmp);
+        if(res != UA_STATUSCODE_GOOD)
+            UA_LOG_ERROR(dm->logging, UA_LOGCATEGORY_SERVER,
+                         "Cannot append the path to the discovery url. Out of memory.");
         UA_free(entry->pathTmp);
         entry->pathTmp = NULL;
     }
@@ -437,6 +464,7 @@ mdns_create_txt(UA_DiscoveryManager *dm, const char *fullServiceDomain, const ch
             if(!allocPath) {
                 UA_LOG_ERROR(dm->logging, UA_LOGCATEGORY_SERVER,
                              "Cannot alloc memory for txt path");
+                xht_free(h);
                 return;
             }
             memcpy(allocPath, path, pathLen);
@@ -446,6 +474,7 @@ mdns_create_txt(UA_DiscoveryManager *dm, const char *fullServiceDomain, const ch
             if(!allocPath) {
                 UA_LOG_ERROR(dm->logging, UA_LOGCATEGORY_SERVER,
                              "Cannot alloc memory for txt path");
+                xht_free(h);
                 return;
             }
             allocPath[0] = '/';
@@ -465,8 +494,15 @@ mdns_create_txt(UA_DiscoveryManager *dm, const char *fullServiceDomain, const ch
     char *caps = NULL;
     if(capsLen) {
         /* freed when xht_free is called */
-        /* todo: malloc may fail: return a statuscode */
         caps = (char*)UA_malloc(sizeof(char) * capsLen);
+        if(!caps) {
+            UA_LOG_ERROR(dm->logging, UA_LOGCATEGORY_SERVER,
+                         "Cannot alloc memory for txt capabilities");
+            if(allocPath)
+                UA_free(allocPath);
+            xht_free(h);
+            return;
+        }
         size_t idx = 0;
         for(size_t i = 0; i < capabilitiesSize; i++) {
             memcpy(caps + idx, (const char *) capabilites[i].data, capabilites[i].length);
@@ -641,6 +677,8 @@ typedef enum {
     UA_DISCOVERY_TLS     /* OPC UA HTTPS mapping */
 } UA_DiscoveryProtocol;
 
+#define UA_DISCOVERYURL_PATH_CAPACITY 1024
+
 /* Create a mDNS Record for the given server info and adds it to the mDNS output
  * queue.
  *
@@ -743,16 +781,7 @@ MulticastDiscoveryCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
         return;
 
     char portStr[16];
-    UA_UInt16 myPort = *port;
-    for(size_t i = 0; i < 16; i++) {
-        if(myPort == 0) {
-            portStr[i] = 0;
-            break;
-        }
-        unsigned char rem = (unsigned char)(myPort % 10);
-        portStr[i] = (char)(rem + 48); /* to ascii */
-        myPort = myPort / 10;
-    }
+    snprintf(portStr, sizeof(portStr), "%u", (unsigned)*port);
 
     struct addrinfo *infoptr;
     int res = getaddrinfo((const char*)address->data, portStr, NULL, &infoptr);
@@ -762,10 +791,13 @@ MulticastDiscoveryCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
     /* Parse and process the message */
     struct message mm;
     memset(&mm, 0, sizeof(struct message));
-    UA_Boolean rr = message_parse(&mm, (unsigned char*)msg.data, msg.length);
-    if(rr)
-        mdnsd_in(dm->mdnsDaemon, &mm, infoptr->ai_addr,
-                 (unsigned short)infoptr->ai_addrlen);
+    int rr = message_parse(&mm, (unsigned char*)msg.data);
+    if(rr == 0) { /* 0 = success in new mdnsd API */
+        inet_addr_t from;
+        memset(&from, 0, sizeof(from));
+        memcpy(&from, infoptr->ai_addr, infoptr->ai_addrlen);
+        mdnsd_in(dm->mdnsDaemon, &mm, &from);
+    }
     freeaddrinfo(infoptr);
 }
 
@@ -775,15 +807,13 @@ sendMulticastMessages(UA_DiscoveryManager *dm) {
         return;
     UA_ConnectionManager *cm = dm->cm;
 
-    struct sockaddr ip;
-    memset(&ip, 0, sizeof(struct sockaddr));
-    ip.sa_family = AF_INET; /* Ipv4 */
+    inet_addr_t to;
+    memset(&to, 0, sizeof(to));
 
     struct message mm;
     memset(&mm, 0, sizeof(struct message));
 
-    unsigned short sport = 0;
-    while(mdnsd_out(dm->mdnsDaemon, &mm, &ip, &sport) > 0) {
+    while(mdnsd_out(dm->mdnsDaemon, &mm, &to) > 0) {
         int len = message_packet_len(&mm);
         char* buf = (char*)message_packet(&mm);
         if(len > 0) {
@@ -1191,6 +1221,11 @@ UA_Discovery_addRecord(UA_DiscoveryManager *dm, const UA_String *servername,
     if(capabilitiesSize > 0 && !capabilites)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
 
+    /* Reject oversized paths before they reach a stack allocation or any
+     * discovery state is modified. */
+    if(path->length >= UA_DISCOVERYURL_PATH_CAPACITY)
+        return UA_STATUSCODE_BADOUTOFRANGE;
+
     size_t hostnameLen = hostname->length;
     size_t servernameLen = servername->length;
     if(hostnameLen == 0 || servernameLen == 0)
@@ -1313,7 +1348,7 @@ UA_Discovery_addRecord(UA_DiscoveryManager *dm, const UA_String *servername,
     mdns_set_address_record(dm, fullServiceDomain, localDomain);
 
     /* TXT record: [servername]-[hostname]._opcua-tcp._tcp.local. TXT path=/ caps=NA,DA,... */
-    UA_STACKARRAY(char, pathChars, path->length + 1);
+    char pathChars[UA_DISCOVERYURL_PATH_CAPACITY];
     if(createTxt) {
         if(path->length > 0)
             memcpy(pathChars, path->data, path->length);

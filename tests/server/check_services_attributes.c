@@ -327,6 +327,30 @@ START_TEST(ReadSingleAttributeDisplayNameWithoutTimestamp) {
     UA_NODESTORE_DELETE(server, (UA_Node*)compNode);
 } END_TEST
 
+START_TEST(ReadDisplayNameWithTwoByteLocale) {
+    UA_LocaleId *localeIds = (UA_LocaleId*)UA_Array_new(3, &UA_TYPES[UA_TYPES_STRING]);
+    ck_assert(localeIds != NULL);
+    localeIds[0] = UA_STRING_ALLOC("de");
+    localeIds[1] = UA_STRING_ALLOC("fr");
+    localeIds[2] = UA_STRING_ALLOC("it");
+    server->adminSession.localeIds = localeIds;
+    server->adminSession.localeIdsSize = 3;
+
+    UA_LocalizedText germanDisplayName = UA_LOCALIZEDTEXT("de-DE", "die Antwort");
+    UA_StatusCode retval = UA_Server_writeDisplayName(
+        server, UA_NODEID_STRING(1, "the.answer"), germanDisplayName);
+    ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
+
+    UA_LocalizedText displayName;
+    UA_LocalizedText_init(&displayName);
+    retval = UA_Server_readDisplayName(server, UA_NODEID_STRING(1, "the.answer"),
+                                       &displayName);
+    ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
+    ck_assert(UA_String_equal(&displayName.locale, &germanDisplayName.locale));
+    ck_assert(UA_String_equal(&displayName.text, &germanDisplayName.text));
+    UA_LocalizedText_clear(&displayName);
+} END_TEST
+
 START_TEST(ReadSingleAttributeDescriptionWithoutTimestamp) {
     UA_ReadValueId rvi;
     UA_ReadValueId_init(&rvi);
@@ -670,6 +694,20 @@ START_TEST(ReadSingleAttributeDataTypeDefinitionWithoutTimestamp) {
     UA_DataValue_clear(&resp);
 } END_TEST
 
+START_TEST(ReadSingleAttributeOutOfRange) {
+    static const UA_UInt32 attributeIds[] = {28, 0x80000000u, 0xffffffffu};
+    UA_ReadValueId rvi;
+    UA_ReadValueId_init(&rvi);
+    rvi.nodeId = UA_NODEID_NUMERIC(0, UA_NS0ID_SERVER);
+    rvi.attributeId = attributeIds[_i];
+
+    UA_DataValue resp = UA_Server_read(server, &rvi,
+                                       UA_TIMESTAMPSTORETURN_NEITHER);
+    ck_assert(resp.hasStatus);
+    ck_assert_uint_eq(resp.status, UA_STATUSCODE_BADATTRIBUTEIDINVALID);
+    UA_DataValue_clear(&resp);
+} END_TEST
+
 /* Tests for writeValue method */
 
 START_TEST(WriteSingleAttributeNodeId) {
@@ -1002,6 +1040,20 @@ START_TEST(WriteSingleAttributeValueRangeFromArray) {
     ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
 } END_TEST
 
+START_TEST(WriteSingleAttributeValueRangeExceedsArray) {
+    /* The range is reduced to 0:2,0:1 (3x3 array), so 12 elements don't fit */
+    UA_Int32 values[12] = {0};
+    UA_WriteValue wValue;
+    UA_WriteValue_init(&wValue);
+    UA_Variant_setArray(&wValue.value.value, values, 12, &UA_TYPES[UA_TYPES_INT32]);
+    wValue.value.hasValue = true;
+    wValue.nodeId = UA_NODEID_STRING(1, "myarray");
+    wValue.indexRange = UA_STRING("0:5,0:1");
+    wValue.attributeId = UA_ATTRIBUTEID_VALUE;
+    UA_StatusCode retval = UA_Server_write(server, &wValue);
+    ck_assert_int_eq(retval, UA_STATUSCODE_BADINDEXRANGEINVALID);
+} END_TEST
+
 START_TEST(WriteSingleAttributeDataType) {
     UA_WriteValue wValue;
     UA_WriteValue_init(&wValue);
@@ -1113,6 +1165,190 @@ START_TEST(WriteSingleDataSourceAttributeValue) {
     ck_assert_int_eq(retval, UA_STATUSCODE_BADWRITENOTSUPPORTED);
 } END_TEST
 
+/* OPC UA Part 3: Writing the StatusCode of a value requires
+ * the StatusWrite bit in the AccessLevel. Uses a non-admin session so that the
+ * server-side AccessLevel check is actually evaluated. */
+START_TEST(WriteValueStatusCodeWithoutStatusWriteBit) {
+    /* Remove StatusWrite bit, keep Read|Write */
+    UA_Server_writeAccessLevel(server, UA_NODEID_STRING(1, "the.answer"),
+                               UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE);
+
+    /* Create a non-admin session */
+    UA_Session *session = NULL;
+    UA_CreateSessionRequest req;
+    UA_CreateSessionRequest_init(&req);
+    req.requestedSessionTimeout = UA_UINT32_MAX;
+    lockServer(server);
+    ck_assert_int_eq(UA_Server_createSession(server, NULL, &req, &session),
+                     UA_STATUSCODE_GOOD);
+
+    /* Attempt to write with hasStatus = true */
+    UA_WriteRequest wReq;
+    UA_WriteRequest_init(&wReq);
+    UA_WriteValue wv;
+    UA_WriteValue_init(&wv);
+    UA_Int32 val = 42;
+    UA_Variant_setScalar(&wv.value.value, &val, &UA_TYPES[UA_TYPES_INT32]);
+    wv.value.hasValue = true;
+    wv.value.hasStatus = true;
+    wv.value.status = UA_STATUSCODE_GOOD;
+    wv.nodeId = UA_NODEID_STRING(1, "the.answer");
+    wv.attributeId = UA_ATTRIBUTEID_VALUE;
+    wReq.nodesToWrite = &wv;
+    wReq.nodesToWriteSize = 1;
+
+    UA_WriteResponse wResp;
+    UA_WriteResponse_init(&wResp);
+    Service_Write(server, session, &wReq, &wResp);
+    ck_assert_int_eq(wResp.resultsSize, 1);
+    ck_assert_int_eq(wResp.results[0], UA_STATUSCODE_BADWRITENOTSUPPORTED);
+    UA_WriteResponse_clear(&wResp);
+    unlockServer(server);
+
+    /* Restore default AccessLevel */
+    UA_Server_writeAccessLevel(server, UA_NODEID_STRING(1, "the.answer"),
+                               UA_ACCESSLEVELMASK_READ |
+                               UA_ACCESSLEVELMASK_STATUSWRITE |
+                               UA_ACCESSLEVELMASK_TIMESTAMPWRITE);
+} END_TEST
+
+/* OPC UA Part 3: Writing the SourceTimestamp of a value
+ * requires the TimestampWrite bit in the AccessLevel. */
+START_TEST(WriteValueTimestampWithoutTimestampWriteBit) {
+    /* Remove TimestampWrite bit, keep Read|Write */
+    UA_Server_writeAccessLevel(server, UA_NODEID_STRING(1, "the.answer"),
+                               UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE);
+
+    /* Create a non-admin session */
+    UA_Session *session = NULL;
+    UA_CreateSessionRequest req;
+    UA_CreateSessionRequest_init(&req);
+    req.requestedSessionTimeout = UA_UINT32_MAX;
+    lockServer(server);
+    ck_assert_int_eq(UA_Server_createSession(server, NULL, &req, &session),
+                     UA_STATUSCODE_GOOD);
+
+    /* Attempt to write with hasSourceTimestamp = true */
+    UA_WriteRequest wReq;
+    UA_WriteRequest_init(&wReq);
+    UA_WriteValue wv;
+    UA_WriteValue_init(&wv);
+    UA_Int32 val = 42;
+    UA_Variant_setScalar(&wv.value.value, &val, &UA_TYPES[UA_TYPES_INT32]);
+    wv.value.hasValue = true;
+    wv.value.hasSourceTimestamp = true;
+    wv.value.sourceTimestamp = 1337;
+    wv.nodeId = UA_NODEID_STRING(1, "the.answer");
+    wv.attributeId = UA_ATTRIBUTEID_VALUE;
+    wReq.nodesToWrite = &wv;
+    wReq.nodesToWriteSize = 1;
+
+    UA_WriteResponse wResp;
+    UA_WriteResponse_init(&wResp);
+    Service_Write(server, session, &wReq, &wResp);
+    ck_assert_int_eq(wResp.resultsSize, 1);
+    ck_assert_int_eq(wResp.results[0], UA_STATUSCODE_BADWRITENOTSUPPORTED);
+    UA_WriteResponse_clear(&wResp);
+    unlockServer(server);
+
+    /* Restore default AccessLevel */
+    UA_Server_writeAccessLevel(server, UA_NODEID_STRING(1, "the.answer"),
+                               UA_ACCESSLEVELMASK_READ |
+                               UA_ACCESSLEVELMASK_STATUSWRITE |
+                               UA_ACCESSLEVELMASK_TIMESTAMPWRITE);
+} END_TEST
+
+/* Verify that writing StatusCode succeeds when the StatusWrite bit is set. */
+START_TEST(WriteValueStatusCodeWithStatusWriteBit) {
+    /* Set Read|Write|StatusWrite */
+    UA_Server_writeAccessLevel(server, UA_NODEID_STRING(1, "the.answer"),
+                               UA_ACCESSLEVELMASK_READ |
+                               UA_ACCESSLEVELMASK_WRITE |
+                               UA_ACCESSLEVELMASK_STATUSWRITE);
+
+    UA_Session *session = NULL;
+    UA_CreateSessionRequest req;
+    UA_CreateSessionRequest_init(&req);
+    req.requestedSessionTimeout = UA_UINT32_MAX;
+    lockServer(server);
+    ck_assert_int_eq(UA_Server_createSession(server, NULL, &req, &session),
+                     UA_STATUSCODE_GOOD);
+
+    UA_WriteRequest wReq;
+    UA_WriteRequest_init(&wReq);
+    UA_WriteValue wv;
+    UA_WriteValue_init(&wv);
+    UA_Int32 val = 42;
+    UA_Variant_setScalar(&wv.value.value, &val, &UA_TYPES[UA_TYPES_INT32]);
+    wv.value.hasValue = true;
+    wv.value.hasStatus = true;
+    wv.value.status = UA_STATUSCODE_GOOD;
+    wv.nodeId = UA_NODEID_STRING(1, "the.answer");
+    wv.attributeId = UA_ATTRIBUTEID_VALUE;
+    wReq.nodesToWrite = &wv;
+    wReq.nodesToWriteSize = 1;
+
+    UA_WriteResponse wResp;
+    UA_WriteResponse_init(&wResp);
+    Service_Write(server, session, &wReq, &wResp);
+    ck_assert_int_eq(wResp.resultsSize, 1);
+    ck_assert_int_eq(wResp.results[0], UA_STATUSCODE_GOOD);
+    UA_WriteResponse_clear(&wResp);
+    unlockServer(server);
+
+    /* Restore default AccessLevel */
+    UA_Server_writeAccessLevel(server, UA_NODEID_STRING(1, "the.answer"),
+                               UA_ACCESSLEVELMASK_READ |
+                               UA_ACCESSLEVELMASK_STATUSWRITE |
+                               UA_ACCESSLEVELMASK_TIMESTAMPWRITE);
+} END_TEST
+
+/* Verify that writing SourceTimestamp succeeds when the TimestampWrite bit
+ * is set. */
+START_TEST(WriteValueTimestampWithTimestampWriteBit) {
+    /* Set Read|Write|TimestampWrite */
+    UA_Server_writeAccessLevel(server, UA_NODEID_STRING(1, "the.answer"),
+                               UA_ACCESSLEVELMASK_READ |
+                               UA_ACCESSLEVELMASK_WRITE |
+                               UA_ACCESSLEVELMASK_TIMESTAMPWRITE);
+
+    UA_Session *session = NULL;
+    UA_CreateSessionRequest req;
+    UA_CreateSessionRequest_init(&req);
+    req.requestedSessionTimeout = UA_UINT32_MAX;
+    lockServer(server);
+    ck_assert_int_eq(UA_Server_createSession(server, NULL, &req, &session),
+                     UA_STATUSCODE_GOOD);
+
+    UA_WriteRequest wReq;
+    UA_WriteRequest_init(&wReq);
+    UA_WriteValue wv;
+    UA_WriteValue_init(&wv);
+    UA_Int32 val = 42;
+    UA_Variant_setScalar(&wv.value.value, &val, &UA_TYPES[UA_TYPES_INT32]);
+    wv.value.hasValue = true;
+    wv.value.hasSourceTimestamp = true;
+    wv.value.sourceTimestamp = 1337;
+    wv.nodeId = UA_NODEID_STRING(1, "the.answer");
+    wv.attributeId = UA_ATTRIBUTEID_VALUE;
+    wReq.nodesToWrite = &wv;
+    wReq.nodesToWriteSize = 1;
+
+    UA_WriteResponse wResp;
+    UA_WriteResponse_init(&wResp);
+    Service_Write(server, session, &wReq, &wResp);
+    ck_assert_int_eq(wResp.resultsSize, 1);
+    ck_assert_int_eq(wResp.results[0], UA_STATUSCODE_GOOD);
+    UA_WriteResponse_clear(&wResp);
+    unlockServer(server);
+
+    /* Restore default AccessLevel */
+    UA_Server_writeAccessLevel(server, UA_NODEID_STRING(1, "the.answer"),
+                               UA_ACCESSLEVELMASK_READ |
+                               UA_ACCESSLEVELMASK_STATUSWRITE |
+                               UA_ACCESSLEVELMASK_TIMESTAMPWRITE);
+} END_TEST
+
 START_TEST(CheckDisplayNameLocalization) {
     /* Add a german localization for the DisplayName attribute */
     UA_WriteValue wValue;
@@ -1207,6 +1443,269 @@ START_TEST(CheckDescriptionLocalization) {
     UA_LocalizedText_clear(&lt);
 } END_TEST
 
+static UA_Server *nullValueServer = NULL;
+static UA_NodeId emptyUInt32NodeId;
+static UA_NodeId emptyStringNodeId;
+static UA_NodeId emptyByteStringNodeId;
+static UA_NodeId emptyDateTimeNodeId;
+static UA_NodeId emptyStructureNodeId;
+static UA_NodeId emptyDiagnosticInfoNodeId;
+
+static void setupNullValue(void) {
+    nullValueServer = UA_Server_new();
+    ck_assert(nullValueServer != NULL);
+    UA_ServerConfig *config = UA_Server_getConfig(nullValueServer);
+    UA_ServerConfig_setDefault(config);
+    /* Allow adding variables without a value so we can test the read path */
+    config->allowEmptyVariables = UA_RULEHANDLING_ACCEPT;
+
+    UA_VariableAttributes attr = UA_VariableAttributes_default;
+    attr.accessLevel = UA_ACCESSLEVELMASK_READ | UA_ACCESSLEVELMASK_WRITE;
+    attr.valueRank = UA_VALUERANK_SCALAR;
+    UA_StatusCode retval;
+
+    /* Non-nullable: UInt32 without value */
+    attr.displayName = UA_LOCALIZEDTEXT("en-US", "EmptyUInt32");
+    attr.dataType = UA_NODEID_NUMERIC(0, UA_NS0ID_UINT32);
+    retval = UA_Server_addVariableNode(
+        nullValueServer, UA_NODEID_NULL,
+        UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+        UA_QUALIFIEDNAME(1, "EmptyUInt32"),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
+        attr, NULL, &emptyUInt32NodeId);
+    ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
+
+    /* Nullable: String without value */
+    attr.displayName = UA_LOCALIZEDTEXT("en-US", "EmptyString");
+    attr.dataType = UA_NODEID_NUMERIC(0, UA_NS0ID_STRING);
+    retval = UA_Server_addVariableNode(
+        nullValueServer, UA_NODEID_NULL,
+        UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+        UA_QUALIFIEDNAME(1, "EmptyString"),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
+        attr, NULL, &emptyStringNodeId);
+    ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
+
+    /* Nullable: ByteString without value */
+    attr.displayName = UA_LOCALIZEDTEXT("en-US", "EmptyByteString");
+    attr.dataType = UA_NODEID_NUMERIC(0, UA_NS0ID_BYTESTRING);
+    retval = UA_Server_addVariableNode(
+        nullValueServer, UA_NODEID_NULL,
+        UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+        UA_QUALIFIEDNAME(1, "EmptyByteString"),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
+        attr, NULL, &emptyByteStringNodeId);
+    ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
+
+    /* Nullable: DateTime without value */
+    attr.displayName = UA_LOCALIZEDTEXT("en-US", "EmptyDateTime");
+    attr.dataType = UA_NODEID_NUMERIC(0, UA_NS0ID_DATETIME);
+    retval = UA_Server_addVariableNode(
+        nullValueServer, UA_NODEID_NULL,
+        UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+        UA_QUALIFIEDNAME(1, "EmptyDateTime"),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
+        attr, NULL, &emptyDateTimeNodeId);
+    ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
+
+    /* Nullable: Structure (ExtensionObject) without value */
+    attr.displayName = UA_LOCALIZEDTEXT("en-US", "EmptyStructure");
+    attr.dataType = UA_NODEID_NUMERIC(0, UA_NS0ID_STRUCTURE);
+    retval = UA_Server_addVariableNode(
+        nullValueServer, UA_NODEID_NULL,
+        UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+        UA_QUALIFIEDNAME(1, "EmptyStructure"),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
+        attr, NULL, &emptyStructureNodeId);
+    ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
+
+    /* Nullable: DiagnosticInfo without value */
+    attr.displayName = UA_LOCALIZEDTEXT("en-US", "EmptyDiagnosticInfo");
+    attr.dataType = UA_NODEID_NUMERIC(0, UA_NS0ID_DIAGNOSTICINFO);
+    retval = UA_Server_addVariableNode(
+        nullValueServer, UA_NODEID_NULL,
+        UA_NODEID_NUMERIC(0, UA_NS0ID_OBJECTSFOLDER),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_ORGANIZES),
+        UA_QUALIFIEDNAME(1, "EmptyDiagnosticInfo"),
+        UA_NODEID_NUMERIC(0, UA_NS0ID_BASEDATAVARIABLETYPE),
+        attr, NULL, &emptyDiagnosticInfoNodeId);
+    ck_assert_int_eq(retval, UA_STATUSCODE_GOOD);
+}
+
+static void teardownNullValue(void) {
+    UA_NodeId_clear(&emptyUInt32NodeId);
+    UA_NodeId_clear(&emptyStringNodeId);
+    UA_NodeId_clear(&emptyByteStringNodeId);
+    UA_NodeId_clear(&emptyDateTimeNodeId);
+    UA_NodeId_clear(&emptyStructureNodeId);
+    UA_NodeId_clear(&emptyDiagnosticInfoNodeId);
+    UA_Server_delete(nullValueServer);
+}
+
+/* Non-nullable variable (UInt32) with no value must return Bad StatusCode. */
+START_TEST(ReadEmptyNonNullableValue) {
+    UA_ReadValueId rvi;
+    UA_ReadValueId_init(&rvi);
+    rvi.nodeId = emptyUInt32NodeId;
+    rvi.attributeId = UA_ATTRIBUTEID_VALUE;
+
+    UA_DataValue dv = UA_Server_read(nullValueServer, &rvi,
+                                     UA_TIMESTAMPSTORETURN_NEITHER);
+    ck_assert(dv.hasStatus);
+    ck_assert_int_eq(dv.status, UA_STATUSCODE_BADWAITINGFORINITIALDATA);
+    ck_assert(!dv.hasValue || UA_Variant_isEmpty(&dv.value));
+    UA_DataValue_clear(&dv);
+} END_TEST
+
+/* String is nullable — empty variant with Good status is acceptable. */
+START_TEST(ReadEmptyNullableStringValue) {
+    UA_ReadValueId rvi;
+    UA_ReadValueId_init(&rvi);
+    rvi.nodeId = emptyStringNodeId;
+    rvi.attributeId = UA_ATTRIBUTEID_VALUE;
+
+    UA_DataValue dv = UA_Server_read(nullValueServer, &rvi,
+                                     UA_TIMESTAMPSTORETURN_NEITHER);
+    /* Good status (no hasStatus or status==Good) is acceptable */
+    ck_assert(!dv.hasStatus || dv.status == UA_STATUSCODE_GOOD);
+    UA_DataValue_clear(&dv);
+} END_TEST
+
+/* ByteString is nullable — empty variant with Good status is acceptable. */
+START_TEST(ReadEmptyNullableByteStringValue) {
+    UA_ReadValueId rvi;
+    UA_ReadValueId_init(&rvi);
+    rvi.nodeId = emptyByteStringNodeId;
+    rvi.attributeId = UA_ATTRIBUTEID_VALUE;
+
+    UA_DataValue dv = UA_Server_read(nullValueServer, &rvi,
+                                     UA_TIMESTAMPSTORETURN_NEITHER);
+    ck_assert(!dv.hasStatus || dv.status == UA_STATUSCODE_GOOD);
+    UA_DataValue_clear(&dv);
+} END_TEST
+
+/* DateTime is nullable per Part 6, Section 5.2.2 (Table 1). */
+START_TEST(ReadEmptyNullableDateTimeValue) {
+    UA_ReadValueId rvi;
+    UA_ReadValueId_init(&rvi);
+    rvi.nodeId = emptyDateTimeNodeId;
+    rvi.attributeId = UA_ATTRIBUTEID_VALUE;
+
+    UA_DataValue dv = UA_Server_read(nullValueServer, &rvi,
+                                     UA_TIMESTAMPSTORETURN_NEITHER);
+    ck_assert(!dv.hasStatus || dv.status == UA_STATUSCODE_GOOD);
+    UA_DataValue_clear(&dv);
+} END_TEST
+
+/* Structure / ExtensionObject is nullable (Part 6, Section 5.2.2). */
+START_TEST(ReadEmptyNullableStructureValue) {
+    UA_ReadValueId rvi;
+    UA_ReadValueId_init(&rvi);
+    rvi.nodeId = emptyStructureNodeId;
+    rvi.attributeId = UA_ATTRIBUTEID_VALUE;
+
+    UA_DataValue dv = UA_Server_read(nullValueServer, &rvi,
+                                     UA_TIMESTAMPSTORETURN_NEITHER);
+    ck_assert(!dv.hasStatus || dv.status == UA_STATUSCODE_GOOD);
+    UA_DataValue_clear(&dv);
+} END_TEST
+
+/* DiagnosticInfo is nullable (Part 6, Section 5.2.2). */
+START_TEST(ReadEmptyNullableDiagnosticInfoValue) {
+    UA_ReadValueId rvi;
+    UA_ReadValueId_init(&rvi);
+    rvi.nodeId = emptyDiagnosticInfoNodeId;
+    rvi.attributeId = UA_ATTRIBUTEID_VALUE;
+
+    UA_DataValue dv = UA_Server_read(nullValueServer, &rvi,
+                                     UA_TIMESTAMPSTORETURN_NEITHER);
+    ck_assert(!dv.hasStatus || dv.status == UA_STATUSCODE_GOOD);
+    UA_DataValue_clear(&dv);
+} END_TEST
+
+/* Records the attribute mask of the first getNode call, which is the call
+ * that looks up the node of the Read operation */
+static const UA_Node *
+(*originalGetNode)(void *nsCtx, const UA_NodeId *nodeId,
+                   UA_UInt32 attributeMask, UA_ReferenceTypeSet references,
+                   UA_BrowseDirection referenceDirections);
+static UA_Boolean attributeMaskRecorded;
+static UA_UInt32 recordedAttributeMask;
+
+static const UA_Node *
+recordAttributeMaskGetNode(void *nsCtx, const UA_NodeId *nodeId,
+                           UA_UInt32 attributeMask,
+                           UA_ReferenceTypeSet references,
+                           UA_BrowseDirection referenceDirections) {
+    if(!attributeMaskRecorded) {
+        recordedAttributeMask = attributeMask;
+        attributeMaskRecorded = true;
+    }
+    return originalGetNode(nsCtx, nodeId, attributeMask, references,
+                           referenceDirections);
+}
+
+/* The Read service tells the Nodestore which attribute is read, so that a
+ * Nodestore can return a node with only that attribute */
+START_TEST(ReadRequestsAttributeFromNodestore) {
+    static const struct {
+        UA_AttributeId attributeId;
+        UA_UInt32 attributeMask;
+    } expected[] = {
+        {UA_ATTRIBUTEID_NODEID, UA_NODEATTRIBUTESMASK_NODEID},
+        {UA_ATTRIBUTEID_NODECLASS, UA_NODEATTRIBUTESMASK_NODECLASS},
+        {UA_ATTRIBUTEID_BROWSENAME, UA_NODEATTRIBUTESMASK_BROWSENAME},
+        {UA_ATTRIBUTEID_DISPLAYNAME, UA_NODEATTRIBUTESMASK_DISPLAYNAME},
+        {UA_ATTRIBUTEID_DESCRIPTION, UA_NODEATTRIBUTESMASK_DESCRIPTION},
+        {UA_ATTRIBUTEID_WRITEMASK, UA_NODEATTRIBUTESMASK_WRITEMASK},
+        {UA_ATTRIBUTEID_USERWRITEMASK, UA_NODEATTRIBUTESMASK_USERWRITEMASK},
+        {UA_ATTRIBUTEID_ISABSTRACT, UA_NODEATTRIBUTESMASK_ISABSTRACT},
+        {UA_ATTRIBUTEID_SYMMETRIC, UA_NODEATTRIBUTESMASK_SYMMETRIC},
+        {UA_ATTRIBUTEID_INVERSENAME, UA_NODEATTRIBUTESMASK_INVERSENAME},
+        {UA_ATTRIBUTEID_CONTAINSNOLOOPS, UA_NODEATTRIBUTESMASK_CONTAINSNOLOOPS},
+        {UA_ATTRIBUTEID_EVENTNOTIFIER, UA_NODEATTRIBUTESMASK_EVENTNOTIFIER},
+        {UA_ATTRIBUTEID_VALUE, UA_NODEATTRIBUTESMASK_VALUE},
+        {UA_ATTRIBUTEID_DATATYPE, UA_NODEATTRIBUTESMASK_DATATYPE},
+        {UA_ATTRIBUTEID_VALUERANK, UA_NODEATTRIBUTESMASK_VALUERANK},
+        {UA_ATTRIBUTEID_ARRAYDIMENSIONS, UA_NODEATTRIBUTESMASK_ARRAYDIMENSIONS},
+        {UA_ATTRIBUTEID_ACCESSLEVEL, UA_NODEATTRIBUTESMASK_ACCESSLEVEL},
+        {UA_ATTRIBUTEID_USERACCESSLEVEL, UA_NODEATTRIBUTESMASK_USERACCESSLEVEL},
+        {UA_ATTRIBUTEID_MINIMUMSAMPLINGINTERVAL,
+         UA_NODEATTRIBUTESMASK_MINIMUMSAMPLINGINTERVAL},
+        {UA_ATTRIBUTEID_HISTORIZING, UA_NODEATTRIBUTESMASK_HISTORIZING},
+        {UA_ATTRIBUTEID_EXECUTABLE, UA_NODEATTRIBUTESMASK_EXECUTABLE},
+        {UA_ATTRIBUTEID_USEREXECUTABLE, UA_NODEATTRIBUTESMASK_USEREXECUTABLE},
+        {UA_ATTRIBUTEID_DATATYPEDEFINITION, UA_NODEATTRIBUTESMASK_DATATYPEDEFINITION},
+        {UA_ATTRIBUTEID_ROLEPERMISSIONS, UA_NODEATTRIBUTESMASK_ROLEPERMISSIONS},
+        {UA_ATTRIBUTEID_USERROLEPERMISSIONS, UA_NODEATTRIBUTESMASK_ROLEPERMISSIONS},
+        {UA_ATTRIBUTEID_ACCESSRESTRICTIONS, UA_NODEATTRIBUTESMASK_ACCESSRESTRICTIONS},
+        {UA_ATTRIBUTEID_ACCESSLEVELEX, UA_NODEATTRIBUTESMASK_ACCESSLEVEL}
+    };
+
+    UA_Nodestore *ns = &UA_Server_getConfig(server)->nodestore;
+    originalGetNode = ns->getNode;
+    ns->getNode = recordAttributeMaskGetNode;
+
+    UA_ReadValueId rvi;
+    UA_ReadValueId_init(&rvi);
+    rvi.nodeId = UA_NODEID_STRING(1, "the.answer");
+    for(size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
+        rvi.attributeId = expected[i].attributeId;
+        attributeMaskRecorded = false;
+        UA_DataValue dv = UA_Server_read(server, &rvi, UA_TIMESTAMPSTORETURN_NEITHER);
+        UA_DataValue_clear(&dv);
+        ck_assert(attributeMaskRecorded);
+        ck_assert_uint_eq(recordedAttributeMask, expected[i].attributeMask);
+    }
+
+    ns->getNode = originalGetNode;
+} END_TEST
+
 static Suite * testSuite_services_attributes(void) {
     Suite *s = suite_create("services_attributes_read");
 
@@ -1219,6 +1718,7 @@ static Suite * testSuite_services_attributes(void) {
     tcase_add_test(tc_readSingleAttributes, ReadSingleAttributeNodeClassWithoutTimestamp);
     tcase_add_test(tc_readSingleAttributes, ReadSingleAttributeBrowseNameWithoutTimestamp);
     tcase_add_test(tc_readSingleAttributes, ReadSingleAttributeDisplayNameWithoutTimestamp);
+    tcase_add_test(tc_readSingleAttributes, ReadDisplayNameWithTwoByteLocale);
     tcase_add_test(tc_readSingleAttributes, ReadSingleAttributeDescriptionWithoutTimestamp);
     tcase_add_test(tc_readSingleAttributes, ReadSingleAttributeWriteMaskWithoutTimestamp);
     tcase_add_test(tc_readSingleAttributes, ReadSingleAttributeUserWriteMaskWithoutTimestamp);
@@ -1242,6 +1742,7 @@ static Suite * testSuite_services_attributes(void) {
     tcase_add_test(tc_readSingleAttributes, ReadSingleDataSourceAttributeDataTypeWithoutTimestamp);
     tcase_add_test(tc_readSingleAttributes, ReadSingleDataSourceAttributeArrayDimensionsWithoutTimestamp);
     tcase_add_test(tc_readSingleAttributes, ReadSingleAttributeDataTypeDefinitionWithoutTimestamp);
+    tcase_add_loop_test(tc_readSingleAttributes, ReadSingleAttributeOutOfRange, 0, 3);
 
     suite_add_tcase(s, tc_readSingleAttributes);
 
@@ -1265,6 +1766,7 @@ static Suite * testSuite_services_attributes(void) {
     tcase_add_test(tc_writeSingleAttributes, WriteSingleAttributeDataType);
     tcase_add_test(tc_writeSingleAttributes, WriteSingleAttributeValueRangeFromScalar);
     tcase_add_test(tc_writeSingleAttributes, WriteSingleAttributeValueRangeFromArray);
+    tcase_add_test(tc_writeSingleAttributes, WriteSingleAttributeValueRangeExceedsArray);
     tcase_add_test(tc_writeSingleAttributes, WriteSingleAttributeValueRank);
     tcase_add_test(tc_writeSingleAttributes, WriteSingleAttributeArrayDimensions);
     tcase_add_test(tc_writeSingleAttributes, WriteSingleAttributeAccessLevel);
@@ -1273,6 +1775,10 @@ static Suite * testSuite_services_attributes(void) {
     tcase_add_test(tc_writeSingleAttributes, WriteSingleAttributeHistorizing);
     tcase_add_test(tc_writeSingleAttributes, WriteSingleAttributeExecutable);
     tcase_add_test(tc_writeSingleAttributes, WriteSingleDataSourceAttributeValue);
+    tcase_add_test(tc_writeSingleAttributes, WriteValueStatusCodeWithoutStatusWriteBit);
+    tcase_add_test(tc_writeSingleAttributes, WriteValueTimestampWithoutTimestampWriteBit);
+    tcase_add_test(tc_writeSingleAttributes, WriteValueStatusCodeWithStatusWriteBit);
+    tcase_add_test(tc_writeSingleAttributes, WriteValueTimestampWithTimestampWriteBit);
 
     suite_add_tcase(s, tc_writeSingleAttributes);
 
@@ -1281,6 +1787,21 @@ static Suite * testSuite_services_attributes(void) {
     tcase_add_test(tc_localization, CheckDisplayNameLocalization);
     tcase_add_test(tc_localization, CheckDescriptionLocalization);
     suite_add_tcase(s, tc_localization);
+
+    TCase *tc_nullValue = tcase_create("nullValueStatusCode");
+    tcase_add_checked_fixture(tc_nullValue, setupNullValue, teardownNullValue);
+    tcase_add_test(tc_nullValue, ReadEmptyNonNullableValue);
+    tcase_add_test(tc_nullValue, ReadEmptyNullableStringValue);
+    tcase_add_test(tc_nullValue, ReadEmptyNullableByteStringValue);
+    tcase_add_test(tc_nullValue, ReadEmptyNullableDateTimeValue);
+    tcase_add_test(tc_nullValue, ReadEmptyNullableStructureValue);
+    tcase_add_test(tc_nullValue, ReadEmptyNullableDiagnosticInfoValue);
+    suite_add_tcase(s, tc_nullValue);
+
+    TCase *tc_attributeMask = tcase_create("attributeMask");
+    tcase_add_checked_fixture(tc_attributeMask, setup, teardown);
+    tcase_add_test(tc_attributeMask, ReadRequestsAttributeFromNodestore);
+    suite_add_tcase(s, tc_attributeMask);
 
     return s;
 }

@@ -14,6 +14,7 @@
  *    Copyright 2017-2018 (c) Thomas Stalder, Blue Time Concept SA
  *    Copyright 2018 (c) Fabian Arndt, Root-Core
  *    Copyright 2017-2019 (c) HMS Industrial Networks AB (Author: Jonas Green)
+  *   Copyright 2026 (c) o6 Automation GmbH (Author: Andreas Ebner)
  */
 
 #include "ua_server_internal.h"
@@ -459,6 +460,8 @@ Operation_TransferSubscription(UA_Server *server, UA_Session *session,
                                const UA_Boolean *sendInitialValues,
                                const UA_UInt32 *subscriptionId,
                                UA_TransferResult *result) {
+    UA_LOCK_ASSERT(&server->serviceMutex, 1);
+
     /* Get the subscription. This requires a server-wide lookup instead of the
      * usual session-wide lookup. */
     UA_Subscription *sub = getSubscriptionById(server, *subscriptionId);
@@ -484,7 +487,6 @@ Operation_TransferSubscription(UA_Server *server, UA_Session *session,
 
     /* Check with AccessControl if the transfer is allowed */
     if(server->config.accessControl.allowTransferSubscription) {
-        UA_LOCK_ASSERT(&server->serviceMutex, 1);
         if(!server->config.accessControl.
            allowTransferSubscription(server, &server->config.accessControl,
                                      oldSession ? &oldSession->sessionId : NULL,
@@ -539,6 +541,10 @@ Operation_TransferSubscription(UA_Server *server, UA_Session *session,
 
     /* <-- The point of no return --> */
 
+    /* Mark the old subscription as transferred to prevent incorrect
+     * diagnostic counter updates when it is deleted */
+    sub->wasTransferred = true;
+
     /* Move over the MonitoredItems and adjust the backpointers */
     LIST_INIT(&newSub->monitoredItems);
     UA_MonitoredItem *mon, *mon_tmp;
@@ -548,6 +554,15 @@ Operation_TransferSubscription(UA_Server *server, UA_Session *session,
         LIST_INSERT_HEAD(&newSub->monitoredItems, mon, listEntry);
     }
     sub->monitoredItemsSize = 0;
+
+    /* Move over the samplingMonitoredItems and adjust the backpointers */
+    LIST_INIT(&newSub->samplingMonitoredItems);
+    UA_MonitoredItem *smon, *smon_tmp;
+    LIST_FOREACH_SAFE(smon, &sub->samplingMonitoredItems, sampling.subscriptionSampling, smon_tmp) {
+        LIST_REMOVE(smon, sampling.subscriptionSampling);
+        LIST_INSERT_HEAD(&newSub->samplingMonitoredItems, smon,
+                         sampling.subscriptionSampling);
+    }
 
     /* Move over the notification queue */
     TAILQ_INIT(&newSub->notificationQueue);
