@@ -671,6 +671,15 @@ Operation_Read(UA_Server *server, UA_Session *session, UA_TimestampsToReturn *tt
                                    attributeId2AttributeMask((UA_AttributeId)rvi->attributeId),
                                    UA_REFERENCETYPESET_NONE,
                                    UA_BROWSEDIRECTION_INVALID);
+    if(server->config.NodeIDUnknownCallback) {
+        UA_StatusCode st = server->config.NodeIDUnknownCallback(
+            server, server->config.NodeIDUnknownServerContext, &rvi->nodeId);
+        if(st == UA_STATUSCODE_GOOD)
+            node = UA_NODESTORE_GET_SELECTIVE(
+                server, &rvi->nodeId,
+                attributeId2AttributeMask((UA_AttributeId)rvi->attributeId),
+                UA_REFERENCETYPESET_NONE, UA_BROWSEDIRECTION_INVALID);
+    }
     if(!node) {
         dv->hasStatus = true;
         dv->status = UA_STATUSCODE_BADNODEIDUNKNOWN;
