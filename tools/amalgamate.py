@@ -67,9 +67,16 @@ else:
 #define %s
 ''' % (outname.upper() + u"_H_", outname.upper() + u"_H_"))
 
+# Section markers inserted by CMake (ua_mark_sections). Files after a marker
+# are wrapped in the #ifdef of their section until the next marker.
+section_re = re.compile(r"^@SECTION:(SERVER|CLIENT|COMMON)@$")
+section_guards = {"SERVER": u"UA_ENABLE_SERVER", "CLIENT": u"UA_ENABLE_CLIENT"}
+
 # Remove the filesystem folder prefix
 initial = 999
 for fname in args.inputs:
+    if section_re.match(fname):
+        continue
     pos = fname.find("include")
     if pos < 0:
         pos = fname.find("src")
@@ -78,7 +85,19 @@ for fname in args.inputs:
     if pos - 1 < initial:
         initial = pos - 1
 
+section = "COMMON"
+def close_section():
+    if section in section_guards:
+        file.write(u"\n#endif /* %s */\n" % section_guards[section])
+
 for fname in args.inputs:
+    sec_res = section_re.match(fname)
+    if sec_res:
+        close_section()
+        section = sec_res.group(1)
+        if section in section_guards:
+            file.write(u"\n#ifdef %s\n" % section_guards[section])
+        continue
     with io.open(fname, encoding='utf8', errors='replace') as infile:
         file.write(u"\n/**** amalgamated original file \"" + fname[initial:] + u"\" ****/\n\n")
         print ("Integrating file '" + fname + "' ... ", end=""),
@@ -91,6 +110,8 @@ for fname in args.inputs:
         file.flush()
         os.fsync(file.fileno())
         print ("done."),
+
+close_section()
 
 if not is_c:
     file.write(u"#endif /* %s */\n" % (outname.upper() + u"_H_"))

@@ -41,6 +41,13 @@
 #ifndef UA_ENABLE_AMALGAMATION
 #cmakedefine UA_ENABLE_AMALGAMATION
 #endif
+
+/* Server / client selection. Undefine UA_ENABLE_SERVER for a client-only
+ * build (no nodestore, services, namespace zero, PubSub). Undefine
+ * UA_ENABLE_CLIENT for a server-only build. In the amalgamated open62541.h
+ * both can be switched here without regenerating the file. */
+#cmakedefine UA_ENABLE_SERVER
+#cmakedefine UA_ENABLE_CLIENT
 #cmakedefine UA_ENABLE_METHODCALLS
 #cmakedefine UA_ENABLE_NODEMANAGEMENT
 #cmakedefine UA_ENABLE_SUBSCRIPTIONS
@@ -88,6 +95,36 @@
 #cmakedefine UA_ENABLE_PUBSUB_MONITORING
 #cmakedefine UA_ENABLE_PUBSUB_BUFMALLOC
 #cmakedefine UA_ENABLE_PUBSUB_SKS
+
+/* Server-only features are not available without the server. The LDS
+ * registration and the PubSub SKS use the client internally. */
+#ifndef UA_ENABLE_SERVER
+# undef UA_ENABLE_DIAGNOSTICS
+# undef UA_ENABLE_DISCOVERY
+# undef UA_ENABLE_DISCOVERY_MULTICAST
+# undef UA_ENABLE_DISCOVERY_SEMAPHORE
+# undef UA_ENABLE_NODESET_INJECTOR
+# undef UA_INFORMATION_MODEL_AUTOLOAD
+# undef UA_ENABLE_SUBSCRIPTIONS_EVENTS
+# undef UA_ENABLE_SUBSCRIPTIONS_ALARMS_CONDITIONS
+# undef UA_ENABLE_PUBSUB
+# undef UA_ENABLE_PUBSUB_ENCRYPTION
+# undef UA_ENABLE_PUBSUB_FILE_CONFIG
+# undef UA_ENABLE_PUBSUB_INFORMATIONMODEL
+# undef UA_ENABLE_PUBSUB_MONITORING
+# undef UA_ENABLE_PUBSUB_BUFMALLOC
+# undef UA_ENABLE_PUBSUB_SKS
+# undef UA_GENERATED_NAMESPACE_ZERO
+# undef UA_GENERATED_NAMESPACE_ZERO_FULL
+#endif
+#ifndef UA_ENABLE_CLIENT
+# undef UA_ENABLE_DISCOVERY
+# undef UA_ENABLE_DISCOVERY_MULTICAST
+# undef UA_ENABLE_PUBSUB_SKS
+#endif
+#if !defined(UA_ENABLE_SERVER) && !defined(UA_ENABLE_CLIENT)
+# error "At least one of UA_ENABLE_SERVER and UA_ENABLE_CLIENT must be defined"
+#endif
 
 /* Options for Debugging */
 #cmakedefine UA_DEBUG

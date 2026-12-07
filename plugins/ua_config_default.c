@@ -13,14 +13,18 @@
  *    Copyright 2020 (c) Wind River Systems, Inc.
  */
 
-#include <open62541/client.h>
-#include <open62541/client_config_default.h>
-#include <open62541/plugin/accesscontrol_default.h>
-#include <open62541/plugin/nodestore_default.h>
 #include <open62541/plugin/log_stdout.h>
 #include <open62541/plugin/pki_default.h>
 #include <open62541/plugin/securitypolicy_default.h>
+#ifdef UA_ENABLE_CLIENT
+#include <open62541/client.h>
+#include <open62541/client_config_default.h>
+#endif
+#ifdef UA_ENABLE_SERVER
+#include <open62541/plugin/accesscontrol_default.h>
+#include <open62541/plugin/nodestore_default.h>
 #include <open62541/server_config_default.h>
+#endif
 
 #include "../deps/mp_printf.h"
 
@@ -34,6 +38,7 @@
 /* Struct initialization works across ANSI C/C99/C++ if it is done when the
  * variable is first declared. Assigning values to existing structs is
  * heterogeneous across the three. */
+#ifdef UA_ENABLE_SERVER
 static UA_INLINE UA_UInt32Range
 UA_UINT32RANGE(UA_UInt32 min, UA_UInt32 max) {
     UA_UInt32Range range = {min, max};
@@ -45,6 +50,7 @@ UA_DURATIONRANGE(UA_Duration min, UA_Duration max) {
     UA_DurationRange range = {min, max};
     return range;
 }
+#endif /* UA_ENABLE_SERVER */
 
 /* Request the private key password from stdin if no callback is defined */
 #ifdef UA_ENABLE_ENCRYPTION
@@ -68,6 +74,8 @@ readPrivateKeyPassword(UA_ByteString *password) {
     return UA_STATUSCODE_GOOD;
 }
 #endif
+
+#ifdef UA_ENABLE_SERVER
 
 UA_Server *
 UA_Server_new(void) {
@@ -185,6 +193,8 @@ UA_Server_runUntilInterrupt(UA_Server *server) {
 
 #endif /* defined(UA_ARCHITECTURE_POSIX) || defined(UA_ARCHITECTURE_WIN32) */
 
+#endif /* UA_ENABLE_SERVER */
+
 /*******************************/
 /* Default Connection Settings */
 /*******************************/
@@ -219,6 +229,8 @@ const UA_ConnectionConfig UA_ConnectionConfig_default = {
 #define STRINGIFY(arg) #arg
 #define VERSION(MAJOR, MINOR, PATCH, LABEL) \
     STRINGIFY(MAJOR) "." STRINGIFY(MINOR) "." STRINGIFY(PATCH) LABEL
+
+#ifdef UA_ENABLE_SERVER
 
 static UA_StatusCode
 addEndpoint(UA_ServerConfig *conf,
@@ -1085,6 +1097,10 @@ UA_ServerConfig_setDefaultWithSecureSecurityPolicies(UA_ServerConfig *conf,
 
 #endif
 
+#endif /* UA_ENABLE_SERVER */
+
+#ifdef UA_ENABLE_CLIENT
+
 /***************************/
 /* Default Client Settings */
 /***************************/
@@ -1397,3 +1413,5 @@ UA_ClientConfig_setAuthenticationCert(UA_ClientConfig *config,
     return clientConfig_setAuthenticationSecurityPolicies(config, certificateAuth, privateKeyAuth);
 }
 #endif
+
+#endif /* UA_ENABLE_CLIENT */

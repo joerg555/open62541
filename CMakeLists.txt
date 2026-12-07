@@ -97,6 +97,33 @@ endif()
 option(UA_ENABLE_AMALGAMATION "Concatenate the library to a single file open62541.h/.c" OFF)
 option(UA_AMALGAMATION_MULTIARCH "Create an architecture-independent amalgamation if UA_ENABLE_AMALGAMATION is ON" OFF)
 option(BUILD_SHARED_LIBS "Enable building of shared libraries (dll/so)" OFF)
+
+# Server / client selection
+option(UA_ENABLE_SERVER "Build the server (nodestore, services, namespace zero, PubSub)" ON)
+option(UA_ENABLE_CLIENT "Build the client" ON)
+if(NOT UA_ENABLE_SERVER AND NOT UA_ENABLE_CLIENT)
+    message(FATAL_ERROR "At least one of UA_ENABLE_SERVER and UA_ENABLE_CLIENT must be enabled")
+endif()
+if(NOT UA_ENABLE_SERVER)
+    # Server-only features. The normal variables take precedence over the
+    # option() definitions below (policy CMP0077).
+    message(STATUS "Client-only build: server-only features are disabled")
+    foreach(_ua_opt DIAGNOSTICS DISCOVERY DISCOVERY_MULTICAST DISCOVERY_SEMAPHORE
+                    NODESETLOADER NODESET_INJECTOR
+                    SUBSCRIPTIONS_EVENTS SUBSCRIPTIONS_ALARMS_CONDITIONS
+                    PUBSUB PUBSUB_ENCRYPTION PUBSUB_SKS PUBSUB_INFORMATIONMODEL
+                    PUBSUB_FILE_CONFIG PUBSUB_MONITORING PUBSUB_BUFMALLOC)
+        set(UA_ENABLE_${_ua_opt} OFF)
+    endforeach()
+    set(UA_INFORMATION_MODEL_AUTOLOAD "")
+endif()
+if(NOT UA_ENABLE_CLIENT)
+    # The LDS registration and the PubSub SKS use the client internally
+    message(STATUS "Server-only build: discovery (LDS) and PubSub SKS are disabled")
+    set(UA_ENABLE_DISCOVERY OFF)
+    set(UA_ENABLE_DISCOVERY_MULTICAST OFF)
+    set(UA_ENABLE_PUBSUB_SKS OFF)
+endif()
 set(UA_LOGLEVEL 100 CACHE STRING "Minimal level for logs (in addition to the log plugin settings) (100=TRACE, 200=DEBUG, 300=INFO, 400=WARNING, 500=ERROR, 600=FATAL)")
 option(UA_ENABLE_DIAGNOSTICS "Enable diagnostics information exposed by the server" ON)
 option(UA_ENABLE_METHODCALLS "Enable the Method service set" ON)
@@ -229,6 +256,12 @@ endif()
 if(UA_NAMESPACE_ZERO STREQUAL "FULL")
     set(UA_GENERATED_NAMESPACE_ZERO_FULL ON)
 else()
+    set(UA_GENERATED_NAMESPACE_ZERO_FULL OFF)
+endif()
+
+# Namespace zero is only part of the server information model
+if(NOT UA_ENABLE_SERVER)
+    set(UA_GENERATED_NAMESPACE_ZERO OFF)
     set(UA_GENERATED_NAMESPACE_ZERO_FULL OFF)
 endif()
 
@@ -1167,6 +1200,50 @@ if(UA_ENABLE_NODESETLOADER)
     endif()
 endif()
 
+##############################
+# Server / client file split #
+##############################
+
+# Files that belong only to the server or only to the client. Everything else
+# (types, encodings, SecureChannel, EventLoop, crypto, logging) is common.
+set(UA_SERVER_FILE_REGEX
+    "/src/server/|/src/pubsub/|/namespace0_generated\\.|/src_generated/mdnsd/|/deps/nodesetLoader/|/nodesetinjector\\.|/include/open62541/server|/plugin/nodestore|/plugin/accesscontrol|/plugin/historydata|/plugin/nodesetloader|/plugins/ua_accesscontrol_default\\.|/plugins/ua_nodestore_|/plugins/ua_config_json\\.|/plugins/historydata/|/plugins/ua_nodesetloader\\.|/securitypolicy_pubsub_")
+set(UA_CLIENT_FILE_REGEX "/src/client/")
+
+# Drop the files of a disabled part
+foreach(_ua_list lib_headers lib_sources plugin_headers plugin_sources exported_headers)
+    if(NOT UA_ENABLE_SERVER)
+        list(FILTER ${_ua_list} EXCLUDE REGEX "${UA_SERVER_FILE_REGEX}")
+    endif()
+    if(NOT UA_ENABLE_CLIENT)
+        list(FILTER ${_ua_list} EXCLUDE REGEX "${UA_CLIENT_FILE_REGEX}")
+    endif()
+endforeach()
+
+# Insert section markers for tools/amalgamate.py. The amalgamation wraps the
+# server files in #ifdef UA_ENABLE_SERVER and the client files in #ifdef
+# UA_ENABLE_CLIENT, so that both can be switched off in the generated config
+# section of open62541.h without regenerating the file.
+function(ua_mark_sections out_var)
+    set(_out)
+    set(_cur "COMMON")
+    foreach(_f ${ARGN})
+        if(_f MATCHES "${UA_SERVER_FILE_REGEX}")
+            set(_sec "SERVER")
+        elseif(_f MATCHES "${UA_CLIENT_FILE_REGEX}")
+            set(_sec "CLIENT")
+        else()
+            set(_sec "COMMON")
+        endif()
+        if(NOT _sec STREQUAL _cur)
+            list(APPEND _out "@SECTION:${_sec}@")
+            set(_cur ${_sec})
+        endif()
+        list(APPEND _out ${_f})
+    endforeach()
+    set(${out_var} ${_out} PARENT_SCOPE)
+endfunction()
+
 #########################
 # Generate source files #
 #########################
@@ -1298,17 +1375,20 @@ add_custom_target(open62541-generator-statuscode DEPENDS
 
 if(UA_ENABLE_AMALGAMATION)
     # single-file release
+    ua_mark_sections(amalgamation_header_inputs ${exported_headers} ${plugin_headers})
+    ua_mark_sections(amalgamation_source_inputs
+                     ${lib_headers} ${lib_sources} ${plugin_sources} ${architecture_headers} ${architecture_sources})
     add_custom_command(OUTPUT ${PROJECT_BINARY_DIR}/open62541.h
                        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/amalgamate.py
                                ${OPEN62541_VERSION} ${CMAKE_CURRENT_BINARY_DIR}/open62541.h
-                               ${exported_headers} ${plugin_headers}
+                               ${amalgamation_header_inputs}
                        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/amalgamate.py
                                ${exported_headers} ${plugin_headers})
 
     add_custom_command(OUTPUT ${PROJECT_BINARY_DIR}/open62541.c
                        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/amalgamate.py
                                ${OPEN62541_VERSION} ${CMAKE_CURRENT_BINARY_DIR}/open62541.c
-                               ${lib_headers} ${lib_sources} ${plugin_sources} ${architecture_headers} ${architecture_sources}
+                               ${amalgamation_source_inputs}
                        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tools/amalgamate.py ${lib_headers}
                                ${lib_sources} ${architecture_sources} ${plugin_sources} ${architecture_headers} ${architecture_sources})
 
@@ -1320,10 +1400,16 @@ if(UA_ENABLE_AMALGAMATION)
                      open62541-generator-transport open62541-generator-statuscode)
 endif()
 
-ua_generate_nodeset(NAME "ns0" FILE ${UA_FILE_NODESETS}
-                    INTERNAL BLACKLIST ${UA_FILE_NS0_BLACKLIST}
-                    IGNORE "${PROJECT_SOURCE_DIR}/tools/nodeset_compiler/NodeID_NS0_Base.txt"
-                    DEPENDS_TARGET "open62541-generator-types")
+if(UA_ENABLE_SERVER)
+    ua_generate_nodeset(NAME "ns0" FILE ${UA_FILE_NODESETS}
+                        INTERNAL BLACKLIST ${UA_FILE_NS0_BLACKLIST}
+                        IGNORE "${PROJECT_SOURCE_DIR}/tools/nodeset_compiler/NodeID_NS0_Base.txt"
+                        DEPENDS_TARGET "open62541-generator-types")
+else()
+    # No namespace zero in a client-only build. Keep the target name for the
+    # dependencies below.
+    add_custom_target(open62541-generator-namespace)
+endif()
 
 if(UA_ENABLE_NODESET_INJECTOR)
     message(STATUS "Nodesetinjector feature enabled")
@@ -1503,6 +1589,12 @@ target_link_libraries(open62541 PRIVATE ${open62541_LIBRARIES})
 
 # always include, builds with make doc
 add_subdirectory(doc)
+
+if(NOT (UA_ENABLE_SERVER AND UA_ENABLE_CLIENT))
+    if(UA_BUILD_EXAMPLES OR UA_BUILD_UNIT_TESTS OR UA_BUILD_FUZZING OR UA_BUILD_OSS_FUZZ OR UA_BUILD_FUZZING_CORPUS)
+        message(FATAL_ERROR "Examples, unit tests and fuzzing need UA_ENABLE_SERVER and UA_ENABLE_CLIENT")
+    endif()
+endif()
 
 if(UA_BUILD_EXAMPLES)
     if(UA_ENABLE_AMALGAMATION)
